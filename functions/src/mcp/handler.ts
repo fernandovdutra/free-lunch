@@ -17,6 +17,7 @@ import { getMcpOAuthConfig, oauthChallenge, protectedResourceMetadata, verifyMcp
 export const mcp = onRequest(
   {
     region: 'europe-west1',
+    minInstances: 1,
     cors: false,
     secrets: ['MCP_SECRET_TOKEN', 'SINGLE_USER_ID'],
     timeoutSeconds: 120,
