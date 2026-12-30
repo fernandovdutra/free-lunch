@@ -22,6 +22,26 @@ Lunch and an external AI exchange files in a Google Drive folder.
   untouched since. Items whose transaction changed since the snapshot are
   parked as `stale`, never forced.
 
+## On-demand snapshots
+
+The daily 06:30 export is not the only way to get a snapshot. Two trigger
+paths run the same export immediately:
+
+- **Drive trigger file** — drop a file named `request-snapshot.json` into
+  the bridge folder (its content is ignored; `{}` is fine). A dedicated
+  lightweight poller (`pollBridgeSnapshotRequests`, every minute) spots
+  it, runs the snapshot export on the spot, and marks the request
+  processed (Drive appProperties stamp + `bridgeState` record), so each
+  request fires **exactly once** and duplicate request files never cause
+  a second snapshot. If the export fails, the request is left unprocessed
+  and the next poll retries it. This is the path for an AI with Drive
+  access: drop the file at any time and a fresh snapshot lands in the
+  folder within about a minute.
+- **Callable** — `runBridgeSnapshotNow` (owner/editor only, same auth as
+  the review-queue callables) runs the export synchronously and returns
+  `{ fileName, date, transactionCount }`. It exists for a future in-app
+  "Snapshot now" button; no UI calls it yet.
+
 ## Switching it on
 
 1. Create a Drive folder (e.g. `Free Lunch Bridge/`) and share it with the
@@ -36,6 +56,8 @@ Lunch and an external AI exchange files in a Google Drive folder.
    the bridge, remove the service account's access to the folder.
 3. Deploy the functions. The next 06:30 run produces the first snapshot;
    the importer picks up any `corrections-*.json` file within 30 minutes.
+   To get a snapshot sooner, drop a `request-snapshot.json` file into the
+   folder (see "On-demand snapshots" above).
 
 `SINGLE_USER_ID` must also be set (it already is, for the MCP server and
 insight jobs): the bridge is single-user by the same boundary.
