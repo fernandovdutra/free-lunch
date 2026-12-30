@@ -1,0 +1,470 @@
+import { FieldValue, type Firestore } from 'firebase-admin/firestore';
+import { isAssignableCategory } from '../categorization/categoryRegistry.js';
+import { parseCorrectionsFile, type BridgeCorrection } from './schema.js';
+import {
+  applyTransactionChanges,
+  captureBefore,
+  BridgeStaleError,
+  type TransactionBefore,
+} from './transactionWrites.js';
+
+/**
+ * Bridge queue service: import -> pending review -> approve/reject -> apply
+ * -> undo. Mirrors the categorization proposal machinery's shape
+ * (`categorization/commandService.ts`) as a sibling implementation, per the
+ * plan (§3.2c): the proposal system is built for rule/counterparty changes,
+ * not arbitrary per-transaction edits.
+ *
+ * Collections (all under `users/{ownerId}/`):
+ * - `bridgeCorrections/{correctionId}` — one doc per proposed correction,
+ *   status `pending | applied | rejected | stale | failed | undone`.
+ *   NOTHING is applied at import time; a human approves each item.
+ * - `bridgeOperations/{correctionId}` — audit record for an applied item
+ *   (before/after values), in the style of `categorizationOperations`.
+ * - `bridgeState/main` — importer bookkeeping (processed Drive file IDs,
+ *   last snapshot), so a corrections file is never imported twice.
+ */
+
+export type BridgeCorrectionStatus =
+  | 'pending'
+  | 'applied'
+  | 'rejected'
+  | 'stale'
+  | 'failed'
+  | 'undone';
+
+const UNDO_WINDOW_MS = 90 * 86400_000;
+
+function ownerRoot(db: Firestore, ownerId: string) {
+  return db.collection('users').doc(ownerId);
+}
+
+function cents(amount: number): number {
+  return Math.round(amount * 100);
+}
+
+// ---------------------------------------------------------------------------
+// Import
+// ---------------------------------------------------------------------------
+
+export interface ImportSummary {
+  fileError: string | null;
+  created: number;
+  skippedExisting: number;
+  pending: number;
+  rejected: number;
+  stale: number;
+}
+
+interface CategoryShape {
+  id: string;
+  parentId: string | null;
+  archived?: boolean;
+  status?: string;
+}
+
+/**
+ * Validate one corrections file's content against live data and write each
+ * item into the review queue. Whole-file schema failures create nothing;
+ * per-item problems (unknown IDs, split sums, staleness) are recorded on the
+ * item itself with a machine-readable `statusReason`, so the reviewing AI
+ * sees next day what did not land and why.
+ */
+export async function importCorrectionsContent(
+  db: Firestore,
+  ownerId: string,
+  source: { fileId: string; fileName: string },
+  raw: unknown
+): Promise<ImportSummary> {
+  const summary: ImportSummary = {
+    fileError: null,
+    created: 0,
+    skippedExisting: 0,
+    pending: 0,
+    rejected: 0,
+    stale: 0,
+  };
+
+  const parsed = parseCorrectionsFile(raw);
+  if (!parsed.ok) {
+    summary.fileError = parsed.error;
+    return summary;
+  }
+  const file = parsed.file;
+
+  const owner = ownerRoot(db, ownerId);
+  const categoriesSnap = await owner.collection('categories').get();
+  const categories: CategoryShape[] = categoriesSnap.docs.map((d) => ({
+    id: d.id,
+    parentId: (d.data().parentId as string | null) ?? null,
+    archived: d.data().archived as boolean | undefined,
+    status: d.data().status as string | undefined,
+  }));
+
+  const seenTransactions = new Set<string>();
+
+  for (const correction of file.corrections) {
+    const ref = owner.collection('bridgeCorrections').doc(correction.correctionId);
+    const existing = await ref.get();
+    if (existing.exists) {
+      summary.skippedExisting++;
+      continue;
+    }
+
+    let status: BridgeCorrectionStatus = 'pending';
+    let statusReason: string | null = null;
+    let before: TransactionBefore | null = null;
+    let transactionSummary: Record<string, unknown> | null = null;
+
+    const txnRef = owner.collection('transactions').doc(correction.transactionId);
+    const txnSnap = correction.transactionId.includes('/')
+      ? null
+      : await txnRef.get();
+
+    if (!txnSnap || !txnSnap.exists) {
+      status = 'rejected';
+      statusReason = 'unknown_transaction';
+    } else {
+      const data = txnSnap.data()!;
+      before = captureBefore(data);
+      transactionSummary = {
+        date: data.date?.toDate?.()?.toISOString?.() ?? null,
+        amount: data.amount ?? null,
+        counterparty: data.counterparty ?? null,
+        description: data.description ?? null,
+        categoryId: data.categoryId ?? null,
+      };
+
+      if (
+        correction.setCategoryId !== undefined &&
+        correction.setSplits !== undefined
+      ) {
+        // After a split, the top-level category is meaningless (and the
+        // command service refuses split transactions). One or the other.
+        status = 'rejected';
+        statusReason = 'conflicting_fields';
+      } else if (
+        correction.setCategoryId != null &&
+        !categories.some((c) => c.id === correction.setCategoryId)
+      ) {
+        status = 'rejected';
+        statusReason = 'unknown_category';
+      } else if (
+        correction.setCategoryId != null &&
+        !isAssignableCategory(correction.setCategoryId, categories)
+      ) {
+        status = 'rejected';
+        statusReason = 'category_not_assignable';
+      } else if (correction.setSplits !== undefined) {
+        const splitCategoryBad = correction.setSplits.some(
+          (s) => !isAssignableCategory(s.categoryId, categories)
+        );
+        const splitTotal = correction.setSplits.reduce((sum, s) => sum + cents(s.amount), 0);
+        if (splitCategoryBad) {
+          status = 'rejected';
+          statusReason = 'unknown_category';
+        } else if (splitTotal !== cents(Math.abs(data.amount ?? 0))) {
+          status = 'rejected';
+          statusReason = 'split_sum_mismatch';
+        }
+      }
+
+      if (status === 'pending' && seenTransactions.has(correction.transactionId)) {
+        // Two valid corrections for one transaction in a single file would
+        // race on the same optimistic lock; queue only the first.
+        status = 'rejected';
+        statusReason = 'duplicate_transaction_in_file';
+      }
+
+      if (status === 'pending') {
+        const expectedMillis = Date.parse(correction.expectedUpdatedAt);
+        if (!Number.isFinite(expectedMillis) || expectedMillis !== txnSnap.updateTime!.toMillis()) {
+          status = 'stale';
+          statusReason = 'stale_updated_at';
+        }
+      }
+    }
+    seenTransactions.add(correction.transactionId);
+
+    const proposed: Record<string, unknown> = {};
+    if (correction.setCategoryId !== undefined) proposed.setCategoryId = correction.setCategoryId;
+    if (correction.setSplits !== undefined) {
+      proposed.setSplits = correction.setSplits.map((s) => ({
+        amount: s.amount,
+        categoryId: s.categoryId,
+        note: s.note ?? null,
+      }));
+    }
+    if (correction.addTags !== undefined) proposed.addTags = correction.addTags;
+    if (correction.removeTags !== undefined) proposed.removeTags = correction.removeTags;
+    if (correction.setNote !== undefined) proposed.setNote = correction.setNote;
+
+    await ref.set({
+      correctionId: correction.correctionId,
+      transactionId: correction.transactionId,
+      status,
+      statusReason,
+      reason: correction.reason,
+      confidence: correction.confidence,
+      createdBy: file.createdBy ?? null,
+      forSnapshot: file.forSnapshot ?? null,
+      sourceFileId: source.fileId,
+      sourceFileName: source.fileName,
+      expectedUpdatedAt: correction.expectedUpdatedAt,
+      proposed,
+      before,
+      transaction: transactionSummary,
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    summary.created++;
+    if (status === 'pending') summary.pending++;
+    else if (status === 'rejected') summary.rejected++;
+    else if (status === 'stale') summary.stale++;
+  }
+
+  return summary;
+}
+
+// ---------------------------------------------------------------------------
+// Review queue
+// ---------------------------------------------------------------------------
+
+export async function listBridgeReviewQueue(
+  db: Firestore,
+  ownerId: string,
+  status: BridgeCorrectionStatus = 'pending',
+  limit = 100
+) {
+  const snap = await ownerRoot(db, ownerId)
+    .collection('bridgeCorrections')
+    .where('status', '==', status)
+    .orderBy('createdAt', 'asc')
+    .limit(Math.min(500, Math.max(1, limit)))
+    .get();
+  return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+}
+
+async function getQueueItem(db: Firestore, ownerId: string, correctionId: string) {
+  const ref = ownerRoot(db, ownerId).collection('bridgeCorrections').doc(correctionId);
+  const snap = await ref.get();
+  if (!snap.exists) throw new Error(`Bridge correction not found: ${correctionId}`);
+  return { ref, data: snap.data()! };
+}
+
+export async function rejectBridgeCorrection(db: Firestore, ownerId: string, correctionId: string) {
+  const { ref, data } = await getQueueItem(db, ownerId, correctionId);
+  if (data.status !== 'pending') {
+    throw new Error(`Correction is not pending (status: ${data.status})`);
+  }
+  await ref.update({
+    status: 'rejected',
+    statusReason: 'rejected_by_owner',
+    decidedAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
+  });
+  return { correctionId, status: 'rejected' };
+}
+
+// ---------------------------------------------------------------------------
+// Apply / undo
+// ---------------------------------------------------------------------------
+
+/**
+ * Apply one approved correction through the shared write path
+ * (`transactionWrites.ts`). Re-checks the optimistic lock at apply time: a
+ * transaction that changed since import is parked as `stale`, never forced.
+ */
+export async function approveBridgeCorrection(db: Firestore, ownerId: string, correctionId: string) {
+  const { ref, data } = await getQueueItem(db, ownerId, correctionId);
+  if (data.status === 'applied') return { correctionId, status: 'applied' };
+  if (data.status !== 'pending') {
+    throw new Error(`Correction is not pending (status: ${data.status})`);
+  }
+
+  const proposed = data.proposed as Record<string, unknown>;
+  const correction: BridgeCorrection = {
+    correctionId,
+    transactionId: data.transactionId as string,
+    expectedUpdatedAt: data.expectedUpdatedAt as string,
+    ...(proposed.setCategoryId !== undefined
+      ? { setCategoryId: proposed.setCategoryId as string | null }
+      : {}),
+    ...(proposed.setSplits !== undefined
+      ? { setSplits: proposed.setSplits as BridgeCorrection['setSplits'] }
+      : {}),
+    ...(proposed.addTags !== undefined ? { addTags: proposed.addTags as string[] } : {}),
+    ...(proposed.removeTags !== undefined ? { removeTags: proposed.removeTags as string[] } : {}),
+    ...(proposed.setNote !== undefined ? { setNote: proposed.setNote as string | null } : {}),
+    reason: data.reason as string,
+    confidence: data.confidence as number,
+  };
+  const expectedMillis = Date.parse(correction.expectedUpdatedAt);
+
+  try {
+    const applied = await applyTransactionChanges(db, ownerId, correction, expectedMillis);
+    const owner = ownerRoot(db, ownerId);
+    const batch = db.batch();
+    batch.set(owner.collection('bridgeOperations').doc(correctionId), {
+      correctionId,
+      transactionId: correction.transactionId,
+      status: 'applied',
+      before: applied.before,
+      after: applied.after,
+      appliedFields: applied.appliedFields,
+      categoryOperationId: applied.categoryOperationId,
+      sourceFileId: data.sourceFileId ?? null,
+      appliedAt: FieldValue.serverTimestamp(),
+    });
+    batch.update(ref, {
+      status: 'applied',
+      statusReason: null,
+      decidedAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    await batch.commit();
+    return { correctionId, status: 'applied' };
+  } catch (err) {
+    if (err instanceof BridgeStaleError) {
+      await ref.update({
+        status: 'stale',
+        statusReason: 'stale_updated_at',
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      return { correctionId, status: 'stale' };
+    }
+    const message = err instanceof Error ? err.message : 'Unknown error';
+    await ref.update({
+      status: 'failed',
+      statusReason: message,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    throw err;
+  }
+}
+
+function sameValue(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
+/**
+ * Undo an applied correction by restoring its recorded before-values —
+ * but only for fields whose current value still equals what the bridge set
+ * (the same conflict rule `undoCorrection` uses). A transaction edited since
+ * is left untouched and reported as a conflict.
+ */
+export async function undoBridgeCorrection(db: Firestore, ownerId: string, correctionId: string) {
+  const owner = ownerRoot(db, ownerId);
+  const opRef = owner.collection('bridgeOperations').doc(correctionId);
+  const opSnap = await opRef.get();
+  if (!opSnap.exists) throw new Error(`Bridge operation not found: ${correctionId}`);
+  const op = opSnap.data()!;
+  if (op.status !== 'applied') throw new Error(`Operation is not applied (status: ${op.status})`);
+  const appliedAt = op.appliedAt?.toMillis?.() ?? 0;
+  if (appliedAt && appliedAt < Date.now() - UNDO_WINDOW_MS) {
+    throw new Error('Undo window expired');
+  }
+
+  const before = op.before as TransactionBefore;
+  const after = op.after as TransactionBefore;
+  const appliedFields = (op.appliedFields as string[]) ?? [];
+  const txnRef = owner.collection('transactions').doc(op.transactionId as string);
+
+  const restored = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(txnRef);
+    if (!snap.exists) return false;
+    const current = captureBefore(snap.data()!);
+
+    if (appliedFields.includes('category')) {
+      const categorization = snap.data()!.categorization as Record<string, unknown> | undefined;
+      if (categorization?.operationId !== op.categoryOperationId) return false;
+    }
+    if (appliedFields.includes('splits')) {
+      if (current.isSplit !== after.isSplit || !sameValue(current.splits, after.splits)) return false;
+    }
+    if (appliedFields.includes('tags') && !sameValue(current.tags, after.tags)) return false;
+    if (appliedFields.includes('note') && current.note !== after.note) return false;
+
+    const update: Record<string, unknown> = { updatedAt: FieldValue.serverTimestamp() };
+    if (appliedFields.includes('category')) {
+      update.categoryId = before.categoryId;
+      update.categorySource = before.categorySource;
+      update.categoryConfidence = before.categoryConfidence;
+      update.categorization = before.categorization ?? FieldValue.delete();
+    }
+    if (appliedFields.includes('splits')) {
+      update.isSplit = before.isSplit;
+      update.splits = before.splits;
+    }
+    if (appliedFields.includes('tags')) update.tags = before.tags;
+    if (appliedFields.includes('note')) update.note = before.note;
+    tx.update(txnRef, update);
+    return true;
+  });
+
+  if (!restored) {
+    return { correctionId, status: 'applied', conflict: true };
+  }
+
+  const batch = db.batch();
+  batch.update(opRef, { status: 'undone', undoneAt: FieldValue.serverTimestamp() });
+  batch.update(owner.collection('bridgeCorrections').doc(correctionId), {
+    status: 'undone',
+    updatedAt: FieldValue.serverTimestamp(),
+  });
+  await batch.commit();
+  return { correctionId, status: 'undone', conflict: false };
+}
+
+// ---------------------------------------------------------------------------
+// Importer bookkeeping (bridgeState)
+// ---------------------------------------------------------------------------
+
+export async function isBridgeFileProcessed(
+  db: Firestore,
+  ownerId: string,
+  fileId: string
+): Promise<boolean> {
+  const snap = await ownerRoot(db, ownerId).collection('bridgeState').doc('main').get();
+  const processed = snap.data()?.processedFiles as Record<string, unknown> | undefined;
+  return !!processed && fileId in processed;
+}
+
+export async function recordBridgeFileProcessed(
+  db: Firestore,
+  ownerId: string,
+  fileId: string,
+  outcome: Record<string, unknown>
+): Promise<void> {
+  await ownerRoot(db, ownerId)
+    .collection('bridgeState')
+    .doc('main')
+    .set(
+      {
+        processedFiles: { [fileId]: { ...outcome, at: FieldValue.serverTimestamp() } },
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+}
+
+export async function recordBridgeSnapshot(
+  db: Firestore,
+  ownerId: string,
+  info: { fileId: string; fileName: string; date: string }
+): Promise<void> {
+  await ownerRoot(db, ownerId)
+    .collection('bridgeState')
+    .doc('main')
+    .set(
+      {
+        lastSnapshotFileId: info.fileId,
+        lastSnapshotFileName: info.fileName,
+        lastSnapshotDate: info.date,
+        lastSnapshotAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+}

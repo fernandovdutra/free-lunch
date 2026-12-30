@@ -1,0 +1,41 @@
+# AI Bridge (two-way Drive file exchange)
+
+Path two of the Free Lunch AI bridge: instead of an MCP connection, Free
+Lunch and an external AI exchange files in a Google Drive folder.
+
+- **Snapshot** (Free Lunch → AI): `exportBridgeSnapshot` runs daily at
+  06:30 Europe/Amsterdam and uploads `snapshot-YYYY-MM-DD.json` — a
+  versioned JSON document with the full category list, the last 90 days of
+  transactions (including `id`, `tags`, `note`, and an `updatedAt`
+  optimistic-lock token per transaction), plus budgets, goals, advisor
+  memory and bank-connection status as context. Snapshots older than the
+  retention window (default 30 days) are deleted by the same job.
+- **Corrections** (AI → Free Lunch): the AI drops `corrections-YYYY-MM-DD.json`
+  files (schema: `functions/src/bridge/schema.ts`). `importBridgeCorrections`
+  polls every 30 minutes, validates each item against live data, and writes
+  it into the `bridgeCorrections` review queue. **Importing never applies a
+  change.** Each item is approved or rejected individually
+  (`approveBridgeCorrection` / `rejectBridgeCorrection` callables, rendered
+  by a Settings review card); applying goes through the same write logic as
+  the MCP write tools, writes a `bridgeOperations` audit record, and can be
+  undone (`undoBridgeCorrection`) within 90 days while the transaction is
+  untouched since. Items whose transaction changed since the snapshot are
+  parked as `stale`, never forced.
+
+## Switching it on
+
+1. Create a Drive folder (e.g. `Free Lunch Bridge/`) and share it with the
+   Cloud Functions service account email (the project's default compute /
+   App Engine service account) as Editor. The functions authenticate via
+   Application Default Credentials — no key file is stored anywhere.
+2. The folder's ID is baked into `functions/src/bridge/config.ts` as
+   `DEFAULT_DRIVE_FOLDER_ID` (the deploy workflow cannot be edited by the
+   GitHub App that ships this code, so no env wiring happens there).
+   `BRIDGE_DRIVE_FOLDER_ID` still overrides it when set, and
+   `BRIDGE_SNAPSHOT_RETENTION_DAYS` (default 30) is optional. To disable
+   the bridge, remove the service account's access to the folder.
+3. Deploy the functions. The next 06:30 run produces the first snapshot;
+   the importer picks up any `corrections-*.json` file within 30 minutes.
+
+`SINGLE_USER_ID` must also be set (it already is, for the MCP server and
+insight jobs): the bridge is single-user by the same boundary.

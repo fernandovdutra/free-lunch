@@ -39,3 +39,11 @@ export { getLiveQuote } from './handlers/getLiveQuote.js';
 export { getFxRate } from './handlers/getFxRate.js';
 export { refreshBenchmarks } from './handlers/refreshBenchmarks.js';
 export { mcp } from './mcp/handler.js';
+export { exportBridgeSnapshot } from './handlers/exportBridgeSnapshot.js';
+export { importBridgeCorrections } from './handlers/importBridgeCorrections.js';
+export {
+  listBridgeReviewQueue,
+  approveBridgeCorrection,
+  rejectBridgeCorrection,
+  undoBridgeCorrection,
+} from './handlers/bridgeCommands.js';
