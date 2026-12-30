@@ -1,0 +1,99 @@
+import { describe, it, expect } from 'vitest';
+import { parseCorrectionsFile } from '../schema.js';
+
+const validCorrection = {
+  correctionId: '2026-12-31-001',
+  transactionId: 'txn-1',
+  expectedUpdatedAt: '2026-12-30T17:02:11.000Z',
+  setCategoryId: 'groceries',
+  reason: 'Counterparty is a supermarket',
+  confidence: 0.9,
+};
+
+function fileWith(corrections: unknown[]) {
+  return {
+    schemaVersion: 1,
+    kind: 'free-lunch-corrections',
+    forSnapshot: '2026-12-31',
+    createdBy: 'external-ai-review',
+    corrections,
+  };
+}
+
+describe('parseCorrectionsFile', () => {
+  it('accepts a well-formed file', () => {
+    const result = parseCorrectionsFile(fileWith([validCorrection]));
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.file.corrections).toHaveLength(1);
+      expect(result.file.corrections[0].setCategoryId).toBe('groceries');
+    }
+  });
+
+  it('accepts clear-category (null), splits, tags and note changes', () => {
+    const result = parseCorrectionsFile(
+      fileWith([
+        { ...validCorrection, correctionId: 'a-1', setCategoryId: null },
+        {
+          ...validCorrection,
+          correctionId: 'a-2',
+          setCategoryId: undefined,
+          setSplits: [
+            { amount: 30, categoryId: 'groceries' },
+            { amount: 25.5, categoryId: 'household', note: 'cleaning' },
+          ],
+        },
+        {
+          ...validCorrection,
+          correctionId: 'a-3',
+          setCategoryId: undefined,
+          addTags: ['work-lunch'],
+          removeTags: ['misc'],
+          setNote: null,
+        },
+      ])
+    );
+    expect(result.ok).toBe(true);
+  });
+
+  it('rejects a wrong schema version or kind', () => {
+    expect(parseCorrectionsFile({ ...fileWith([validCorrection]), schemaVersion: 2 }).ok).toBe(false);
+    expect(parseCorrectionsFile({ ...fileWith([validCorrection]), kind: 'other' }).ok).toBe(false);
+  });
+
+  it('rejects a correction that proposes no change', () => {
+    const { setCategoryId: _dropped, ...noChange } = validCorrection;
+    const result = parseCorrectionsFile(fileWith([noChange]));
+    expect(result.ok).toBe(false);
+  });
+
+  it('rejects out-of-range confidence and bad ids', () => {
+    expect(parseCorrectionsFile(fileWith([{ ...validCorrection, confidence: 1.5 }])).ok).toBe(false);
+    expect(parseCorrectionsFile(fileWith([{ ...validCorrection, correctionId: 'bad id!' }])).ok).toBe(false);
+    expect(parseCorrectionsFile(fileWith([{ ...validCorrection, expectedUpdatedAt: 'yesterday' }])).ok).toBe(false);
+  });
+
+  it('rejects negative split amounts and single-row splits', () => {
+    const bad = {
+      ...validCorrection,
+      setCategoryId: undefined,
+      setSplits: [
+        { amount: -30, categoryId: 'groceries' },
+        { amount: 85.5, categoryId: 'household' },
+      ],
+    };
+    expect(parseCorrectionsFile(fileWith([bad])).ok).toBe(false);
+    const single = {
+      ...validCorrection,
+      setCategoryId: undefined,
+      setSplits: [{ amount: 55.5, categoryId: 'groceries' }],
+    };
+    expect(parseCorrectionsFile(fileWith([single])).ok).toBe(false);
+  });
+
+  it('rejects non-object payloads', () => {
+    expect(parseCorrectionsFile(null).ok).toBe(false);
+    expect(parseCorrectionsFile('nope').ok).toBe(false);
+    expect(parseCorrectionsFile([1, 2]).ok).toBe(false);
+  });
+});
