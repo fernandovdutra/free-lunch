@@ -8,12 +8,16 @@ import {
   rejectBridgeCorrection as rejectItem,
   undoBridgeCorrection as undoItem,
 } from '../bridge/service.js';
+import { createGoogleDrive } from '../bridge/drive.js';
+import { runExportBridgeSnapshot } from './exportBridgeSnapshot.js';
 
 /**
  * Callable handlers for the bridge review queue — the server half of the
  * approval flow (plan §3.2c). The Settings "Bridge review" card that renders
  * this queue is modelled on `CategorizationReviewCard.tsx` and calls these,
- * exactly as that card calls the categorization command handlers.
+ * exactly as that card calls the categorization command handlers. Also home
+ * to `runBridgeSnapshotNow`, the on-demand snapshot trigger for a future
+ * in-app button.
  */
 
 const correctionId = z.object({
@@ -83,6 +87,33 @@ export const rejectBridgeCorrection = onCall(
     try {
       return await rejectItem(getFirestore(), ownerId, parsed.data.correctionId);
     } catch (err) {
+      invalid(err);
+    }
+  }
+);
+
+/**
+ * On-demand snapshot — the server half of a future in-app "Snapshot now"
+ * button (and the immediate alternative to the Drive `request-snapshot.json`
+ * trigger). Runs the exact export the daily schedule runs, for the caller's
+ * data owner, and returns a small summary for the UI to confirm with.
+ */
+export const runBridgeSnapshotNow = onCall(
+  { region: 'europe-west1', cors: true, timeoutSeconds: 300, memory: '512MiB' },
+  async (request) => {
+    const ownerId = await owner(request, ['owner', 'editor']);
+    try {
+      const summary = await runExportBridgeSnapshot(createGoogleDrive(), new Date(), ownerId);
+      if (!summary) {
+        throw new HttpsError('failed-precondition', 'Bridge snapshot is not configured');
+      }
+      return {
+        fileName: summary.fileName,
+        date: summary.date,
+        transactionCount: summary.transactionCount,
+      };
+    } catch (err) {
+      if (err instanceof HttpsError) throw err;
       invalid(err);
     }
   }
