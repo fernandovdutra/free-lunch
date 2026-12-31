@@ -88,7 +88,25 @@ export async function buildSnapshot(
         splits: Array.isArray(data.splits) ? data.splits : null,
         tags: Array.isArray(data.tags) ? (data.tags as string[]) : [],
         note: (data.note as string | null) ?? null,
-        reimbursement: data.reimbursement ?? null,
+        reimbursement: data.reimbursement
+          ? {
+              type: data.reimbursement.type,
+              status: data.reimbursement.status,
+              ...(data.reimbursement.amount !== undefined
+                ? { amount: data.reimbursement.amount }
+                : {}),
+              note: data.reimbursement.note ?? null,
+              linkedTransactionId: data.reimbursement.linkedTransactionId ?? null,
+              ...(data.reimbursement.allocations
+                ? { allocations: data.reimbursement.allocations }
+                : {}),
+              ...(data.reimbursement.unallocatedAmount !== undefined
+                ? { unallocatedAmount: data.reimbursement.unallocatedAmount }
+                : {}),
+              // A raw Timestamp would serialise as {_seconds, _nanoseconds}.
+              clearedAt: toIso(data.reimbursement.clearedAt),
+            }
+          : null,
         bankAccountId: data.bankAccountId ?? null,
         source: data.source ?? null,
         updatedAt: d.updateTime!.toDate().toISOString(),
