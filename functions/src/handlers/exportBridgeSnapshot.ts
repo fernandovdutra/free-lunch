@@ -9,31 +9,49 @@ import { recordBridgeSnapshot } from '../bridge/service.js';
 // functions/src/ARCHITECTURE.md for the boundary and its rationale.
 const SINGLE_USER_ID = process.env.SINGLE_USER_ID ?? '';
 
+/** What a successful snapshot run produced (returned to on-demand callers). */
+export interface BridgeSnapshotSummary {
+  fileId: string;
+  fileName: string;
+  date: string;
+  transactionCount: number;
+}
+
 /**
  * Core of the snapshot job, extracted from the scheduled wrapper so it can
- * be invoked directly in tests. No-ops unless the bridge is configured
- * (`BRIDGE_DRIVE_FOLDER_ID` set and the folder shared with the functions
- * service account) — see `bridge/config.ts`.
+ * be invoked directly in tests and by the on-demand triggers (the Drive
+ * `request-snapshot.json` poll in the importer, and the
+ * `runBridgeSnapshotNow` callable). No-ops (returns null) unless the bridge
+ * is configured (`BRIDGE_DRIVE_FOLDER_ID` set and the folder shared with
+ * the functions service account) — see `bridge/config.ts`. `ownerId`
+ * defaults to the single configured user; the callable passes the resolved
+ * data owner instead.
  */
 export async function runExportBridgeSnapshot(
   drive: BridgeDrive = createGoogleDrive(),
-  now: Date = new Date()
-): Promise<void> {
-  if (!SINGLE_USER_ID) {
+  now: Date = new Date(),
+  ownerId: string = SINGLE_USER_ID
+): Promise<BridgeSnapshotSummary | null> {
+  if (!ownerId) {
     console.error('Bridge snapshot: SINGLE_USER_ID not configured');
-    return;
+    return null;
   }
   const config = getBridgeConfig();
   if (!config) {
     console.log('Bridge snapshot: bridge not configured (BRIDGE_DRIVE_FOLDER_ID unset), skipping');
-    return;
+    return null;
   }
 
   const db = getFirestore();
-  const snapshot = await buildSnapshot(db, SINGLE_USER_ID, now);
-  const fileName = `snapshot-${snapshot.date}.json`;
+  const snapshot = await buildSnapshot(db, ownerId, now);
+  // One fixed file, updated in place. The bridge runs as a service account,
+  // which cannot create new files in a personal Drive folder (it has no
+  // storage quota of its own), so the owner pre-creates this file in the
+  // bridge folder and `uploadJson` finds it by name and PATCHes its content.
+  // The snapshot's own `date` field carries the day it was generated.
+  const fileName = 'snapshot-latest.json';
   const uploaded = await drive.uploadJson(config.driveFolderId, fileName, snapshot);
-  await recordBridgeSnapshot(db, SINGLE_USER_ID, {
+  await recordBridgeSnapshot(db, ownerId, {
     fileId: uploaded.id,
     fileName,
     date: snapshot.date,
@@ -42,17 +60,14 @@ export async function runExportBridgeSnapshot(
     `Bridge snapshot ${fileName}: ${snapshot.transactions.length} transactions uploaded (${uploaded.id})`
   );
 
-  // Retention: delete snapshots older than the configured window. The file
-  // name carries the date (snapshot-YYYY-MM-DD.json), so age is lexical.
-  const cutoff = new Date(now.getTime() - config.retentionDays * 86400_000);
-  const cutoffName = `snapshot-${cutoff.toISOString().slice(0, 10)}.json`;
-  const old = (await drive.listFiles(config.driveFolderId, 'snapshot-')).filter(
-    (f) => f.name < cutoffName
-  );
-  for (const file of old) {
-    await drive.deleteFile(file.id);
-    console.log(`Bridge snapshot: pruned ${file.name}`);
-  }
+  // No retention pruning: there is exactly one rolling snapshot file.
+
+  return {
+    fileId: uploaded.id,
+    fileName,
+    date: snapshot.date,
+    transactionCount: snapshot.transactions.length,
+  };
 }
 
 /**
