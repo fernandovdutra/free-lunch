@@ -33,54 +33,53 @@ vi.mock('../../bridge/snapshot.js', () => ({
   buildSnapshot: (...args: unknown[]) => harness.buildSnapshot(...args),
 }));
 
-// Stand-in for the categorization command service, mimicking the contract
-// transactionWrites relies on (same stub as bridge/__tests__/service.test.ts).
-vi.mock('../../categorization/commandService.js', () => ({
-  validCurrent: (data: Record<string, unknown>) =>
-    !data.isSplit &&
-    !((data.splits as unknown[] | undefined)?.length ?? 0) &&
-    !data.isTransfer &&
-    !(typeof data.categoryId === 'string' && data.categoryId.startsWith('transfer')),
-  previewCorrection: async (
-    db: Firestore,
-    userId: string,
-    _actor: string,
-    input: { transactionId: string; categoryId: string | null }
-  ) => {
-    const snap = await db
-      .collection('users')
-      .doc(userId)
-      .collection('transactions')
-      .doc(input.transactionId)
-      .get();
-    if (!snap.exists || snap.data()?.isSplit) {
-      throw new Error('Transaction missing or split/structural');
-    }
-    return { proposalId: `prop:${input.transactionId}:${input.categoryId ?? 'null'}` };
-  },
-  applyCorrection: async (
-    db: Firestore,
-    userId: string,
-    _actor: string,
-    proposalId: string,
-    operationId: string
-  ) => {
-    const [, transactionId, rawCategory] = proposalId.split(':');
-    const categoryId = rawCategory === 'null' ? null : rawCategory;
-    await db
-      .collection('users')
-      .doc(userId)
-      .collection('transactions')
-      .doc(transactionId)
-      .update({
-        categoryId,
-        categorySource: 'manual',
-        categoryConfidence: categoryId ? 1 : 0,
-        categorization: { schemaVersion: 2, operationId, origin: 'user_override' },
-      });
-    return { status: 'complete' };
-  },
-}));
+// Stand-in for the categorization command service, forwarding the real
+// `validCurrent` export and overriding only previewCorrection/applyCorrection.
+vi.mock('../../categorization/commandService.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../categorization/commandService.js')>();
+  return {
+    ...actual,
+    previewCorrection: async (
+      db: Firestore,
+      userId: string,
+      _actor: string,
+      input: { transactionId: string; categoryId: string | null }
+    ) => {
+      const snap = await db
+        .collection('users')
+        .doc(userId)
+        .collection('transactions')
+        .doc(input.transactionId)
+        .get();
+      if (!snap.exists || !actual.validCurrent(snap.data()!)) {
+        throw new Error('Transaction missing or split/structural');
+      }
+      return { proposalId: `prop:${input.transactionId}:${input.categoryId ?? 'null'}` };
+    },
+    applyCorrection: async (
+      db: Firestore,
+      userId: string,
+      _actor: string,
+      proposalId: string,
+      operationId: string
+    ) => {
+      const [, transactionId, rawCategory] = proposalId.split(':');
+      const categoryId = rawCategory === 'null' ? null : rawCategory;
+      await db
+        .collection('users')
+        .doc(userId)
+        .collection('transactions')
+        .doc(transactionId)
+        .update({
+          categoryId,
+          categorySource: 'manual',
+          categoryConfidence: categoryId ? 1 : 0,
+          categorization: { schemaVersion: 2, operationId, origin: 'user_override' },
+        });
+      return { status: 'complete' };
+    },
+  };
+});
 
 import {
   runPollBridgeSnapshotRequests,
@@ -498,6 +497,32 @@ describe('Drive request-snapshot trigger (1-minute poller)', () => {
     });
     await runPollBridgeSnapshotRequests(drive);
     expect(drive.snapshotUploads()).toHaveLength(1);
+    expect(drive.entries.get(request.id)?.processed).toBe(true);
+    expect(fake.store.has(`users/${UID}/bridgeState/snapshotLock`)).toBe(false);
+  });
+
+  it('re-checks isBridgeFileProcessed after acquiring snapshotLock so a request finished by a prior run is not exported twice', async () => {
+    const { fake, drive } = setup();
+    const request = drive.addFile(SNAPSHOT_REQUEST_FILE_NAME, {});
+
+    // Simulate a prior run recording the file as processed right before this
+    // poll acquires snapshotLock (after this poll's pre-lock check saw it unprocessed).
+    const origRunTx = fake.db.runTransaction.bind(fake.db);
+    let injected = false;
+    fake.db.runTransaction = (async (cb: Parameters<Firestore['runTransaction']>[0]) => {
+      if (!injected) {
+        injected = true;
+        fake.store.set(`users/${UID}/bridgeState/main/processedFiles/${request.id}`, {
+          fileId: request.id,
+          fileName: request.name,
+        });
+      }
+      return origRunTx(cb);
+    }) as Firestore['runTransaction'];
+
+    await runPollBridgeSnapshotRequests(drive);
+    expect(drive.snapshotUploads()).toHaveLength(0);
+    expect(harness.buildSnapshot).not.toHaveBeenCalled();
     expect(drive.entries.get(request.id)?.processed).toBe(true);
     expect(fake.store.has(`users/${UID}/bridgeState/snapshotLock`)).toBe(false);
   });

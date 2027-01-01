@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { FieldValue, Timestamp, type Firestore } from 'firebase-admin/firestore';
 import { isAssignableCategory } from '../categorization/categoryRegistry.js';
 import { validCurrent } from '../categorization/commandService.js';
@@ -27,8 +28,10 @@ import {
  *   lock apply exactly as for queued items.
  * - `bridgeOperations/{correctionId}` — audit record for an applied item
  *   (before/after values), in the style of `categorizationOperations`.
- * - `bridgeState/main` — importer bookkeeping (processed Drive file IDs,
- *   last snapshot), so a corrections file is never imported twice.
+ * - `bridgeState/main` — last snapshot metadata, with bounded per-file
+ *   processed Drive records under `bridgeState/main/processedFiles/{fileId}`
+ *   (plus legacy map read fallback) and an in-flight snapshot poll lease at
+ *   `bridgeState/snapshotLock`.
  */
 
 export type BridgeCorrectionStatus =
@@ -40,6 +43,7 @@ export type BridgeCorrectionStatus =
   | 'undone';
 
 const UNDO_WINDOW_MS = 90 * 86400_000;
+const APPLY_CLAIM_LEASE_MS = 2 * 60_000;
 
 function ownerRoot(db: Firestore, ownerId: string) {
   return db.collection('users').doc(ownerId);
@@ -383,29 +387,35 @@ export async function listBridgeReviewQueue(
   return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
 }
 
-async function getQueueItem(db: Firestore, ownerId: string, correctionId: string) {
-  const ref = ownerRoot(db, ownerId).collection('bridgeCorrections').doc(correctionId);
-  const snap = await ref.get();
-  if (!snap.exists) throw new Error(`Bridge correction not found: ${correctionId}`);
-  return { ref, data: snap.data()! };
-}
-
 export async function rejectBridgeCorrection(
   db: Firestore,
   ownerId: string,
   correctionId: string,
   actorId: string = ownerId
 ) {
-  const { ref, data } = await getQueueItem(db, ownerId, correctionId);
-  if (data.status !== 'pending') {
-    throw new Error(`Correction is not pending (status: ${data.status})`);
-  }
-  await ref.update({
-    status: 'rejected',
-    statusReason: actorId === ownerId ? 'rejected_by_owner' : 'rejected_by_editor',
-    decidedBy: actorId,
-    decidedAt: FieldValue.serverTimestamp(),
-    updatedAt: FieldValue.serverTimestamp(),
+  const ref = ownerRoot(db, ownerId).collection('bridgeCorrections').doc(correctionId);
+  const nowMs = Date.now();
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw new Error(`Bridge correction not found: ${correctionId}`);
+    const data = snap.data()!;
+    if (data.status !== 'pending') {
+      throw new Error(`Correction is not pending (status: ${data.status})`);
+    }
+    const existingClaim = data.applyClaim as
+      | { id?: string; expiresAt?: { toMillis?: () => number } }
+      | undefined;
+    if (existingClaim?.id && (existingClaim.expiresAt?.toMillis?.() ?? 0) > nowMs) {
+      throw new Error(`Correction is already being applied: ${correctionId}`);
+    }
+    tx.update(ref, {
+      status: 'rejected',
+      statusReason: actorId === ownerId ? 'rejected_by_owner' : 'rejected_by_editor',
+      applyClaim: FieldValue.delete(),
+      decidedBy: actorId,
+      decidedAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
   });
   return { correctionId, status: 'rejected' };
 }
@@ -416,8 +426,10 @@ export async function rejectBridgeCorrection(
 
 /**
  * Apply one approved correction through the shared write path
- * (`transactionWrites.ts`). Re-checks the optimistic lock at apply time: a
- * transaction that changed since import is parked as `stale`, never forced.
+ * (`transactionWrites.ts`). Claims `bridgeCorrections/{correctionId}` with a
+ * transactional lease before mutating the transaction so concurrent approvals
+ * cannot race or overwrite an in-flight/applied item to `stale`, and commits
+ * completion or error transitions transactionally.
  */
 export async function approveBridgeCorrection(
   db: Firestore,
@@ -425,11 +437,41 @@ export async function approveBridgeCorrection(
   correctionId: string,
   actorId: string = ownerId
 ) {
-  const { ref, data } = await getQueueItem(db, ownerId, correctionId);
-  if (data.status === 'applied') return { correctionId, status: 'applied' };
-  if (data.status !== 'pending') {
-    throw new Error(`Correction is not pending (status: ${data.status})`);
+  const owner = ownerRoot(db, ownerId);
+  const ref = owner.collection('bridgeCorrections').doc(correctionId);
+  const claimId = randomUUID();
+  const nowMs = Date.now();
+
+  const claimResult = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw new Error(`Bridge correction not found: ${correctionId}`);
+    const itemData = snap.data()!;
+    if (itemData.status === 'applied') return { kind: 'already_applied' as const };
+    if (itemData.status !== 'pending') {
+      throw new Error(`Correction is not pending (status: ${itemData.status})`);
+    }
+    const existingClaim = itemData.applyClaim as
+      | { id?: string; expiresAt?: { toMillis?: () => number } }
+      | undefined;
+    if (existingClaim?.id && (existingClaim.expiresAt?.toMillis?.() ?? 0) > nowMs) {
+      return { kind: 'in_flight' as const };
+    }
+    tx.update(ref, {
+      applyClaim: {
+        id: claimId,
+        actorId,
+        expiresAt: Timestamp.fromMillis(nowMs + APPLY_CLAIM_LEASE_MS),
+      },
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    return { kind: 'claimed' as const, data: itemData };
+  });
+
+  if (claimResult.kind === 'already_applied') return { correctionId, status: 'applied' };
+  if (claimResult.kind === 'in_flight') {
+    throw new Error(`Correction is already being applied: ${correctionId}`);
   }
+  const data = claimResult.data;
 
   const proposed = data.proposed as Record<string, unknown>;
   const correction: BridgeCorrection = {
@@ -464,41 +506,48 @@ export async function approveBridgeCorrection(
       expectedMillis,
       actorId
     );
-    const owner = ownerRoot(db, ownerId);
-    const batch = db.batch();
-    batch.set(owner.collection('bridgeOperations').doc(correctionId), {
-      correctionId,
-      transactionId: correction.transactionId,
-      actorId,
-      status: 'applied',
-      before: applied.before,
-      after: applied.after,
-      appliedFields: applied.appliedFields,
-      categoryOperationId: applied.categoryOperationId,
-      sourceFileId: data.sourceFileId ?? null,
-      appliedAt: FieldValue.serverTimestamp(),
+    const opRef = owner.collection('bridgeOperations').doc(correctionId);
+    await db.runTransaction(async (tx) => {
+      const fresh = await tx.get(ref);
+      const currentStatus = fresh.data()?.status as BridgeCorrectionStatus | undefined;
+      if (currentStatus === 'applied') return;
+      tx.set(opRef, {
+        correctionId,
+        transactionId: correction.transactionId,
+        actorId,
+        status: 'applied',
+        before: applied.before,
+        after: applied.after,
+        appliedFields: applied.appliedFields,
+        categoryOperationId: applied.categoryOperationId,
+        sourceFileId: data.sourceFileId ?? null,
+        appliedAt: FieldValue.serverTimestamp(),
+      });
+      tx.update(ref, {
+        status: 'applied',
+        statusReason: null,
+        applyClaim: FieldValue.delete(),
+        decidedBy: actorId,
+        decidedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
     });
-    batch.update(ref, {
-      status: 'applied',
-      statusReason: null,
-      decidedBy: actorId,
-      decidedAt: FieldValue.serverTimestamp(),
-      updatedAt: FieldValue.serverTimestamp(),
-    });
-    await batch.commit();
     return { correctionId, status: 'applied' };
   } catch (err) {
     if (err instanceof BridgeStaleError) {
-      // Guard against a concurrent approveBridgeCorrection race: if another
-      // caller already applied this item, never overwrite it to `stale`.
+      // Guard against races: if another caller already applied this item or
+      // holds a newer claim, never overwrite it to `stale`.
       const finalStatus = await db.runTransaction(async (tx) => {
         const fresh = await tx.get(ref);
-        const currentStatus = fresh.data()?.status as BridgeCorrectionStatus | undefined;
+        const freshData = fresh.data();
+        const currentStatus = freshData?.status as BridgeCorrectionStatus | undefined;
         if (currentStatus === 'applied') return 'applied' as const;
-        if (currentStatus === 'pending') {
+        const freshClaimId = (freshData?.applyClaim as { id?: string } | undefined)?.id;
+        if (currentStatus === 'pending' && freshClaimId === claimId) {
           tx.update(ref, {
             status: 'stale',
             statusReason: 'stale_updated_at',
+            applyClaim: FieldValue.delete(),
             updatedAt: FieldValue.serverTimestamp(),
           });
           return 'stale' as const;
@@ -510,12 +559,15 @@ export async function approveBridgeCorrection(
     const message = err instanceof Error ? err.message : 'Unknown error';
     const finalStatus = await db.runTransaction(async (tx) => {
       const fresh = await tx.get(ref);
-      const currentStatus = fresh.data()?.status as BridgeCorrectionStatus | undefined;
+      const freshData = fresh.data();
+      const currentStatus = freshData?.status as BridgeCorrectionStatus | undefined;
       if (currentStatus === 'applied') return 'applied' as const;
-      if (currentStatus === 'pending') {
+      const freshClaimId = (freshData?.applyClaim as { id?: string } | undefined)?.id;
+      if (currentStatus === 'pending' && freshClaimId === claimId) {
         tx.update(ref, {
           status: 'failed',
           statusReason: message,
+          applyClaim: FieldValue.delete(),
           updatedAt: FieldValue.serverTimestamp(),
         });
       }

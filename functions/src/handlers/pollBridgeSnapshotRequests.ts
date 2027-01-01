@@ -87,6 +87,19 @@ export async function processBridgeSnapshotRequest(
   }
 
   try {
+    // Re-check processed status after acquiring the lease so a request
+    // finished by a prior run right before we took the lock is not exported
+    // a second time.
+    const stillWaiting: BridgeDriveFile[] = [];
+    for (const file of waiting) {
+      if (await isBridgeFileProcessed(db, SINGLE_USER_ID, file.id)) {
+        await drive.markProcessed(file.id);
+      } else {
+        stillWaiting.push(file);
+      }
+    }
+    if (stillWaiting.length === 0) return null;
+
     let summary: BridgeSnapshotSummary | null;
     try {
       summary = await runExportBridgeSnapshot(drive, new Date());
@@ -104,7 +117,7 @@ export async function processBridgeSnapshotRequest(
       return null;
     }
 
-    for (const file of waiting) {
+    for (const file of stillWaiting) {
       await recordBridgeFileProcessed(db, SINGLE_USER_ID, file.id, {
         fileName: file.name,
         kind: 'snapshot_request',
@@ -117,7 +130,7 @@ export async function processBridgeSnapshotRequest(
     }
     console.log(
       `Bridge snapshot poll: snapshot request honoured -> ${summary.fileName} ` +
-        `(${summary.transactionCount} transactions, ${waiting.length} request file(s) marked processed)`
+        `(${summary.transactionCount} transactions, ${stillWaiting.length} request file(s) marked processed)`
     );
     return summary;
   } finally {

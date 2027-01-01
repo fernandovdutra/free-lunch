@@ -43,7 +43,7 @@ export interface BridgeSnapshot {
   schemaVersion: typeof SNAPSHOT_SCHEMA_VERSION;
   kind: 'free-lunch-snapshot';
   generatedAt: string;
-  /** yyyy-MM-dd (Europe/Amsterdam) — also the file name date. */
+  /** yyyy-MM-dd (Europe/Amsterdam) — the day the snapshot was generated. */
   date: string;
   windowDays: number;
   categories: Array<{ id: string; name: string; parentId: string | null }>;

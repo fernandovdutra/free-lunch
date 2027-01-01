@@ -65,9 +65,12 @@ Lunch and an external AI exchange files in a Google Drive folder.
   has no other type — `status: 'pending' | 'cleared'`, optional `amount`,
   `linkedTransactionId`, `note`; the server stamps `clearedAt`), and
   `clearReimbursement: true` removes a marking. Both are validated at
-  import (no markings on split transactions, cent-exact amounts at or
-  below the transaction amount, linked transactions must exist) and are
-  covered by the same audit/undo machinery as every other field.
+  import (no markings on split or non-expense/income transactions, no
+  overwriting or clearing bundled reimbursement allocations, no splits on
+  reimbursed transactions, no `setCategoryId` on split or transfer
+  transactions, cent-exact amounts at or below the transaction amount, and
+  linked transactions must exist) and are covered by the same audit/undo
+  machinery as every other field.
 
 ## On-demand snapshots
 

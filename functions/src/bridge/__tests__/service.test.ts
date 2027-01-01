@@ -17,70 +17,91 @@ vi.mock('firebase-admin/firestore', () => ({
 const commandServiceSpy = vi.hoisted(() => ({
   actors: [] as string[],
   failPreviewOnce: false,
+  staleApplyOnce: false,
+  onBeforePreview: null as null | (() => void | Promise<void>),
 }));
 
-// Stand-in for the categorization command service, mimicking the contract
-// transactionWrites relies on: preview rejects split/transfer/missing
-// transactions, apply stamps categorySource 'manual' + a categorization block
-// carrying the operationId (as the real applyCorrection does).
-vi.mock('../../categorization/commandService.js', () => ({
-  validCurrent: (data: Record<string, unknown>) =>
-    !data.isSplit &&
-    !((data.splits as unknown[] | undefined)?.length ?? 0) &&
-    !data.isTransfer &&
-    !(typeof data.categoryId === 'string' && data.categoryId.startsWith('transfer')),
-  previewCorrection: async (
-    db: Firestore,
-    userId: string,
-    actor: string,
-    input: { transactionId: string; categoryId: string | null }
-  ) => {
-    commandServiceSpy.actors.push(`preview:${actor}`);
-    if (commandServiceSpy.failPreviewOnce) {
-      commandServiceSpy.failPreviewOnce = false;
-      throw new Error('Injected preview failure');
-    }
-    const snap = await db
-      .collection('users')
-      .doc(userId)
-      .collection('transactions')
-      .doc(input.transactionId)
-      .get();
-    const data = snap.data();
-    if (
-      !snap.exists ||
-      data?.isSplit ||
-      data?.isTransfer ||
-      (typeof data?.categoryId === 'string' && data.categoryId.startsWith('transfer'))
-    ) {
-      throw new Error('Transaction missing or split/structural');
-    }
-    return { proposalId: `prop:${input.transactionId}:${input.categoryId ?? 'null'}` };
-  },
-  applyCorrection: async (
-    db: Firestore,
-    userId: string,
-    actor: string,
-    proposalId: string,
-    operationId: string
-  ) => {
-    commandServiceSpy.actors.push(`apply:${actor}`);
-    const [, transactionId, rawCategory] = proposalId.split(':');
-    const categoryId = rawCategory === 'null' ? null : rawCategory;
-    await db
-      .collection('users')
-      .doc(userId)
-      .collection('transactions')
-      .doc(transactionId)
-      .update({
+// Stand-in for the categorization command service, forwarding the real
+// `validCurrent` export and overriding only previewCorrection/applyCorrection.
+vi.mock('../../categorization/commandService.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../categorization/commandService.js')>();
+  return {
+    ...actual,
+    previewCorrection: async (
+      db: Firestore,
+      userId: string,
+      actor: string,
+      input: {
+        transactionId: string;
+        categoryId: string | null;
+        expectedUpdateMillis?: number;
+      }
+    ) => {
+      commandServiceSpy.actors.push(`preview:${actor}`);
+      if (commandServiceSpy.onBeforePreview) {
+        const hook = commandServiceSpy.onBeforePreview;
+        commandServiceSpy.onBeforePreview = null;
+        await hook();
+      }
+      if (commandServiceSpy.failPreviewOnce) {
+        commandServiceSpy.failPreviewOnce = false;
+        throw new Error('Injected preview failure');
+      }
+      const snap = await db
+        .collection('users')
+        .doc(userId)
+        .collection('transactions')
+        .doc(input.transactionId)
+        .get();
+      if (!snap.exists || !actual.validCurrent(snap.data()!)) {
+        throw new Error('Transaction missing or split/structural');
+      }
+      if (
+        input.expectedUpdateMillis !== undefined &&
+        snap.updateTime!.toMillis() !== input.expectedUpdateMillis
+      ) {
+        throw new Error('Preview is stale; review the changed transaction or rule');
+      }
+      return {
+        proposalId: `prop:${input.transactionId}:${input.categoryId ?? 'null'}:${
+          input.expectedUpdateMillis ?? snap.updateTime!.toMillis()
+        }`,
+      };
+    },
+    applyCorrection: async (
+      db: Firestore,
+      userId: string,
+      actor: string,
+      proposalId: string,
+      operationId: string
+    ) => {
+      commandServiceSpy.actors.push(`apply:${actor}`);
+      if (commandServiceSpy.staleApplyOnce) {
+        commandServiceSpy.staleApplyOnce = false;
+        throw new Error('Preview is stale; review the changed transaction or rule');
+      }
+      const [, transactionId, rawCategory, expectedStr] = proposalId.split(':');
+      const expectedMillis = Number(expectedStr);
+      const ref = db
+        .collection('users')
+        .doc(userId)
+        .collection('transactions')
+        .doc(transactionId);
+      const current = await ref.get();
+      if (!current.exists || current.updateTime!.toMillis() !== expectedMillis) {
+        throw new Error('Preview is stale; review the changed transaction or rule');
+      }
+      const categoryId = rawCategory === 'null' ? null : rawCategory;
+      await ref.update({
         categoryId,
         categorySource: 'manual',
         categoryConfidence: categoryId ? 1 : 0,
         categorization: { schemaVersion: 2, operationId, origin: 'user_override' },
       });
-    return { status: 'complete' };
-  },
-}));
+      return { status: 'complete' };
+    },
+  };
+});
 
 import {
   importCorrectionsContent,
@@ -213,41 +234,49 @@ function createFakeDb(seed: Record<string, Record<string, unknown>> = {}) {
   }
 
   let retryNextTransactionOnce = false;
+  // Serialize transactions to match Firestore's serializable isolation so
+  // concurrent callers cannot both read pre-write state simultaneously.
+  let txQueue: Promise<unknown> = Promise.resolve();
 
   const db = {
     collection: (name: string) => makeCollection(name),
     batch: () => makeBatch(),
-    runTransaction: async <T>(
+    runTransaction: <T>(
       callback: (tx: {
         get: (ref: FakeDoc) => Promise<unknown>;
         update: (ref: FakeDoc, data: Record<string, unknown>) => void;
         set: (ref: FakeDoc, data: Record<string, unknown>) => void;
         delete: (ref: FakeDoc) => void;
       }) => Promise<T>
-    ) => {
-      const runOnce = async () => {
-        const writes: Array<() => Promise<void>> = [];
-        const result = await callback({
-          get: (ref) => (ref.get as () => Promise<unknown>)(),
-          update: (ref, data) => {
-            writes.push(() => (ref.update as (d: unknown) => Promise<void>)(data));
-          },
-          set: (ref, data) => {
-            writes.push(() => (ref.set as (d: unknown) => Promise<void>)(data));
-          },
-          delete: (ref) => {
-            writes.push(() => (ref.delete as () => Promise<void>)());
-          },
-        });
-        return { result, writes };
+    ): Promise<T> => {
+      const exec = async (): Promise<T> => {
+        const runOnce = async () => {
+          const writes: Array<() => Promise<void>> = [];
+          const result = await callback({
+            get: (ref) => (ref.get as () => Promise<unknown>)(),
+            update: (ref, data) => {
+              writes.push(() => (ref.update as (d: unknown) => Promise<void>)(data));
+            },
+            set: (ref, data) => {
+              writes.push(() => (ref.set as (d: unknown) => Promise<void>)(data));
+            },
+            delete: (ref) => {
+              writes.push(() => (ref.delete as () => Promise<void>)());
+            },
+          });
+          return { result, writes };
+        };
+        if (retryNextTransactionOnce) {
+          retryNextTransactionOnce = false;
+          await runOnce(); // discard first attempt's writes, simulating Firestore retry
+        }
+        const { result, writes } = await runOnce();
+        for (const write of writes) await write();
+        return result;
       };
-      if (retryNextTransactionOnce) {
-        retryNextTransactionOnce = false;
-        await runOnce(); // discard first attempt's writes, simulating Firestore retry
-      }
-      const { result, writes } = await runOnce();
-      for (const write of writes) await write();
-      return result;
+      const next = txQueue.then(exec, exec);
+      txQueue = next.catch(() => {});
+      return next;
     },
   };
 
@@ -1071,23 +1100,105 @@ describe('Track 1 hardening: validation, transaction safety, races, actor attrib
     expect(fake.store.has(`users/${UID}/bridgeOperations/partial-1`)).toBe(false);
   });
 
-  it('never overwrites an already-applied item to stale during a concurrent approve race', async () => {
+  it('enforces expectedUpdateMillis through category-only preview/apply and maps stale-preview to stale (not failed)', async () => {
     const fake = seed();
     await importCorrectionsContent(fake.db, UID, source, correctionsFile(fake, [
-      { correctionId: 'race-1', transactionId: 't1', setNote: 'winner' },
+      { correctionId: 'toctou-1', transactionId: 't1', setCategoryId: 'groceries' },
     ]));
 
-    // Run two approvals concurrently: the first commits and bumps updateTime,
-    // the second hits BridgeStaleError and must observe status === 'applied'.
-    const [r1, r2] = await Promise.all([
-      approveBridgeCorrection(fake.db, UID, 'race-1'),
-      approveBridgeCorrection(fake.db, UID, 'race-1'),
-    ]);
+    // Simulate a concurrent edit landing right between initial.get() and previewCorrection().
+    commandServiceSpy.onBeforePreview = () => {
+      fake.bump(TXN);
+    };
 
-    expect(r1).toEqual({ correctionId: 'race-1', status: 'applied' });
-    expect(r2).toEqual({ correctionId: 'race-1', status: 'applied' });
-    expect(fake.store.get(`users/${UID}/bridgeCorrections/race-1`)?.status).toBe('applied');
-    expect(fake.store.get(TXN)?.note).toBe('winner');
+    const res = await approveBridgeCorrection(fake.db, UID, 'toctou-1');
+    expect(res).toEqual({ correctionId: 'toctou-1', status: 'stale' });
+    expect(fake.store.get(TXN)?.categoryId).toBeNull();
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/toctou-1`)).toMatchObject({
+      status: 'stale',
+      statusReason: 'stale_updated_at',
+    });
+
+    // Also verify a stale-preview rejection from applyCorrection maps to stale
+    // and rolls back direct writes when combined with direct fields.
+    await importCorrectionsContent(fake.db, UID, source, correctionsFile(fake, [
+      {
+        correctionId: 'toctou-2',
+        transactionId: 't1',
+        setNote: 'direct note',
+        setCategoryId: 'groceries',
+      },
+    ]));
+    commandServiceSpy.staleApplyOnce = true;
+
+    const res2 = await approveBridgeCorrection(fake.db, UID, 'toctou-2');
+    expect(res2).toEqual({ correctionId: 'toctou-2', status: 'stale' });
+    expect(fake.store.get(TXN)?.note).toBeNull();
+    expect(fake.store.get(TXN)?.categoryId).toBeNull();
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/toctou-2`)).toMatchObject({
+      status: 'stale',
+      statusReason: 'stale_updated_at',
+    });
+  });
+
+  it('rejects a mid-flight concurrent approve via claim lease without overwriting status to stale', async () => {
+    const fake = seed();
+    await importCorrectionsContent(fake.db, UID, source, correctionsFile(fake, [
+      { correctionId: 'race-inflight', transactionId: 't1', setCategoryId: 'groceries' },
+    ]));
+
+    let releaseWinner!: () => void;
+    const winnerPaused = new Promise<void>((resolve) => {
+      releaseWinner = resolve;
+    });
+    let winnerEnteredPreview!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => {
+      winnerEnteredPreview = resolve;
+    });
+
+    commandServiceSpy.onBeforePreview = async () => {
+      winnerEnteredPreview();
+      await winnerPaused;
+    };
+
+    const winnerPromise = approveBridgeCorrection(fake.db, UID, 'race-inflight');
+    await enteredPromise;
+
+    // While winner is mid-flight (holding applyClaim, before completion), a
+    // second concurrent caller must fail cleanly with in-flight error and
+    // never overwrite the item to stale.
+    await expect(approveBridgeCorrection(fake.db, UID, 'race-inflight')).rejects.toThrow(
+      /already being applied/i
+    );
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/race-inflight`)?.status).toBe('pending');
+
+    releaseWinner();
+    expect(await winnerPromise).toEqual({ correctionId: 'race-inflight', status: 'applied' });
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/race-inflight`)?.status).toBe('applied');
+    expect(fake.store.get(TXN)?.categoryId).toBe('groceries');
+  });
+
+  it('never overwrites an already-applied item to stale when a lagging caller hits BridgeStaleError', async () => {
+    const fake = seed();
+    await importCorrectionsContent(fake.db, UID, source, correctionsFile(fake, [
+      { correctionId: 'race-post', transactionId: 't1', setCategoryId: 'groceries' },
+    ]));
+
+    // Simulate another worker having already finished applying the item and
+    // bumped TXN right before this caller's previewCorrection runs.
+    commandServiceSpy.onBeforePreview = () => {
+      fake.bump(TXN);
+      const itemPath = `users/${UID}/bridgeCorrections/race-post`;
+      fake.store.set(itemPath, {
+        ...fake.store.get(itemPath)!,
+        status: 'applied',
+        statusReason: null,
+      });
+    };
+
+    const res = await approveBridgeCorrection(fake.db, UID, 'race-post');
+    expect(res).toEqual({ correctionId: 'race-post', status: 'applied' });
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/race-post`)?.status).toBe('applied');
   });
 
   it('does not add rejected or stale items to seenTransactions so a later valid item for the same transaction queues', async () => {

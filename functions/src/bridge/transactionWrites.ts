@@ -113,6 +113,36 @@ function sameJsonValue(a: unknown, b: unknown): boolean {
   return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 }
 
+function isStalePreviewError(err: unknown): boolean {
+  return err instanceof Error && err.message.startsWith('Preview is stale');
+}
+
+function assertDirectFieldInvariants(
+  data: FirebaseFirestore.DocumentData,
+  correction: BridgeCorrection
+): void {
+  if (correction.setSplits !== undefined && data.reimbursement != null) {
+    throw new Error('Cannot split a reimbursed transaction');
+  }
+  if (correction.setReimbursement !== undefined) {
+    if (data.isSplit === true || (data.splits?.length ?? 0) > 0) {
+      throw new Error('Cannot mark a split transaction as reimbursable');
+    }
+    if ((data.amount ?? 0) >= 0) {
+      throw new Error('Cannot mark a non-expense transaction as reimbursable');
+    }
+    if (hasBundledReimbursement(data.reimbursement)) {
+      throw new Error('Cannot overwrite bundled reimbursement allocations');
+    }
+  }
+  if (
+    correction.clearReimbursement !== undefined &&
+    hasBundledReimbursement(data.reimbursement)
+  ) {
+    throw new Error('Cannot clear bundled reimbursement allocations');
+  }
+}
+
 export async function applyTransactionChanges(
   db: Firestore,
   userId: string,
@@ -131,13 +161,25 @@ export async function applyTransactionChanges(
   const initialData = initial.data()!;
   const before = captureBefore(initialData);
 
-  // Pre-validate every precondition BEFORE any write so a failing category
-  // preview or invalid target state cannot leave partial direct writes behind.
+  const hasDirect =
+    correction.setSplits !== undefined ||
+    (correction.addTags?.length ?? 0) > 0 ||
+    (correction.removeTags?.length ?? 0) > 0 ||
+    correction.setNote !== undefined ||
+    correction.setReimbursement !== undefined ||
+    correction.clearReimbursement !== undefined;
+
+  assertDirectFieldInvariants(initialData, correction);
+
+  // When combining direct writes with a category change, pre-validate the
+  // category invariants BEFORE committing direct fields so a failing category
+  // check cannot leave partial direct writes behind. (Category-only changes
+  // rely on previewCorrection's own checks without a duplicate categories read.)
   if (correction.setCategoryId !== undefined) {
     if (!validCurrent(initialData)) {
       throw new Error('Transaction missing or split/structural');
     }
-    if (correction.setCategoryId !== null) {
+    if (hasDirect && correction.setCategoryId !== null) {
       const categoriesSnap = await userRef.collection('categories').get();
       const categories = categoriesSnap.docs.map((d) => ({
         id: d.id,
@@ -150,93 +192,62 @@ export async function applyTransactionChanges(
       }
     }
   }
-  if (correction.setSplits !== undefined && initialData.reimbursement != null) {
-    throw new Error('Cannot split a reimbursed transaction');
-  }
-  if (correction.setReimbursement !== undefined) {
-    if (initialData.isSplit === true || (initialData.splits?.length ?? 0) > 0) {
-      throw new Error('Cannot mark a split transaction as reimbursable');
-    }
-    if ((initialData.amount ?? 0) >= 0) {
-      throw new Error('Cannot mark a non-expense transaction as reimbursable');
-    }
-    if (hasBundledReimbursement(initialData.reimbursement)) {
-      throw new Error('Cannot overwrite bundled reimbursement allocations');
-    }
-  }
-  if (
-    correction.clearReimbursement !== undefined &&
-    hasBundledReimbursement(initialData.reimbursement)
-  ) {
-    throw new Error('Cannot clear bundled reimbursement allocations');
-  }
 
   const appliedFields: AppliedTransactionChange['appliedFields'] = [];
 
   // 1) Direct field updates (splits / tags / note / reimbursement) in one
-  //    guarded transaction. Build applied fields inside the callback and
-  //    return them so Firestore retries never produce duplicate entries.
-  const hasDirect =
-    correction.setSplits !== undefined ||
-    (correction.addTags?.length ?? 0) > 0 ||
-    (correction.removeTags?.length ?? 0) > 0 ||
-    correction.setNote !== undefined ||
-    correction.setReimbursement !== undefined ||
-    correction.clearReimbursement !== undefined;
-
+  //    guarded transaction. Build applied fields and the exact post-write
+  //    direct state inside the callback so Firestore retries never duplicate
+  //    entries and rollback never relies on an unlocked read.
   let directAfter: TransactionBefore | null = null;
+  let categoryExpectedMillis = expectedUpdateMillis;
+
   if (hasDirect) {
-    const directFields = await db.runTransaction(async (tx) => {
+    const directResult = await db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
       if (!snap.exists) throw new Error(`Transaction not found: ${correction.transactionId}`);
       if (snap.updateTime!.toMillis() !== expectedUpdateMillis) {
         throw new BridgeStaleError(correction.transactionId);
       }
       const data = snap.data()!;
+      assertDirectFieldInvariants(data, correction);
       const update: Record<string, unknown> = { updatedAt: FieldValue.serverTimestamp() };
       const txFields: AppliedTransactionChange['appliedFields'] = [];
+      const nextState: TransactionBefore = captureBefore(data);
 
       if (correction.setSplits !== undefined) {
-        if (data.reimbursement != null) {
-          throw new Error('Cannot split a reimbursed transaction');
-        }
-        update.isSplit = true;
-        update.splits = correction.setSplits.map((s) => ({
+        const splits = correction.setSplits.map((s) => ({
           amount: s.amount,
           categoryId: s.categoryId,
           note: s.note ?? null,
         }));
+        update.isSplit = true;
+        update.splits = splits;
+        nextState.isSplit = true;
+        nextState.splits = splits;
         txFields.push('splits');
       }
       if ((correction.addTags?.length ?? 0) > 0 || (correction.removeTags?.length ?? 0) > 0) {
         const current = Array.isArray(data.tags) ? (data.tags as string[]) : [];
         const removed = new Set(normalizeTags(correction.removeTags ?? []));
-        update.tags = normalizeTags([...current, ...(correction.addTags ?? [])]).filter(
+        const tags = normalizeTags([...current, ...(correction.addTags ?? [])]).filter(
           (tag) => !removed.has(tag)
         );
+        update.tags = tags;
+        nextState.tags = tags;
         txFields.push('tags');
       }
       if (correction.setNote !== undefined) {
         update.note = correction.setNote;
+        nextState.note = correction.setNote;
         txFields.push('note');
       }
       if (correction.clearReimbursement !== undefined) {
-        if (hasBundledReimbursement(data.reimbursement)) {
-          throw new Error('Cannot clear bundled reimbursement allocations');
-        }
         update.reimbursement = null;
+        nextState.reimbursement = null;
         txFields.push('reimbursement');
       }
       if (correction.setReimbursement !== undefined) {
-        if (data.isSplit === true || (data.splits?.length ?? 0) > 0) {
-          throw new Error('Cannot mark a split transaction as reimbursable');
-        }
-        if ((data.amount ?? 0) >= 0) {
-          throw new Error('Cannot mark a non-expense transaction as reimbursable');
-        }
-        if (hasBundledReimbursement(data.reimbursement)) {
-          throw new Error('Cannot overwrite bundled reimbursement allocations');
-        }
         // The correction describes the complete desired marking (see
         // schema.ts). `clearedAt` is server-stamped: kept when the marking
         // was already cleared, stamped on the pending -> cleared
@@ -258,75 +269,101 @@ export async function applyTransactionChanges(
         };
         if (r.amount !== undefined) next.amount = r.amount;
         update.reimbursement = next;
+        nextState.reimbursement = cloneReimbursement(next);
         txFields.push('reimbursement');
       }
       tx.update(ref, update);
-      return txFields;
+      return { txFields, directAfter: nextState };
     });
-    appliedFields.push(...directFields);
-    if (correction.setCategoryId !== undefined) {
-      const midSnap = await ref.get();
-      if (midSnap.exists) directAfter = captureBefore(midSnap.data()!);
-    }
+    appliedFields.push(...directResult.txFields);
+    directAfter = directResult.directAfter;
   }
 
+  const rollbackDirectFields = async () => {
+    if (!hasDirect || !directAfter) return;
+    const expected = directAfter;
+    await db
+      .runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) return;
+        const current = captureBefore(snap.data()!);
+        const rollback: Record<string, unknown> = {};
+        if (
+          appliedFields.includes('splits') &&
+          current.isSplit === expected.isSplit &&
+          sameJsonValue(current.splits, expected.splits)
+        ) {
+          rollback.isSplit = before.isSplit;
+          rollback.splits = before.splits;
+        }
+        if (appliedFields.includes('tags') && sameJsonValue(current.tags, expected.tags)) {
+          rollback.tags = before.tags;
+        }
+        if (appliedFields.includes('note') && current.note === expected.note) {
+          rollback.note = before.note;
+        }
+        if (
+          appliedFields.includes('reimbursement') &&
+          sameJsonValue(current.reimbursement, expected.reimbursement)
+        ) {
+          rollback.reimbursement = before.reimbursement;
+        }
+        if (Object.keys(rollback).length > 0) {
+          rollback.updatedAt = FieldValue.serverTimestamp();
+          tx.update(ref, rollback);
+        }
+      })
+      .catch((rollbackErr) => {
+        console.error(
+          `Bridge write: failed to roll back direct fields for ${correction.transactionId}:`,
+          rollbackErr
+        );
+      });
+  };
+
   // 2) Category change through the categorization command service — the same
-  //    path (and audit trail) as the MCP recategorize tool. Runs after the
-  //    direct writes because its preview pins the doc's updateTime. If this
-  //    step fails unexpectedly after direct writes committed, restore the
-  //    direct fields when still unchanged so no unaudited partial write stays.
+  //    path (and audit trail) as the MCP recategorize tool. Enforces
+  //    `expectedUpdateMillis` (or the verified post-direct-write updateTime)
+  //    through both previewCorrection and applyCorrection so a concurrent edit
+  //    cannot slip in between reads, maps stale-preview rejections to
+  //    BridgeStaleError, and rolls back direct writes on any failure.
   let categoryOperationId: string | null = null;
   if (correction.setCategoryId !== undefined) {
     try {
+      if (hasDirect && directAfter) {
+        const midSnap = await ref.get();
+        if (!midSnap.exists) {
+          throw new BridgeStaleError(correction.transactionId);
+        }
+        const midState = captureBefore(midSnap.data()!);
+        const directIntact =
+          (!appliedFields.includes('splits') ||
+            (midState.isSplit === directAfter.isSplit &&
+              sameJsonValue(midState.splits, directAfter.splits))) &&
+          (!appliedFields.includes('tags') || sameJsonValue(midState.tags, directAfter.tags)) &&
+          (!appliedFields.includes('note') || midState.note === directAfter.note) &&
+          (!appliedFields.includes('reimbursement') ||
+            sameJsonValue(midState.reimbursement, directAfter.reimbursement));
+        if (!directIntact || midState.categoryId !== before.categoryId) {
+          throw new BridgeStaleError(correction.transactionId);
+        }
+        categoryExpectedMillis = midSnap.updateTime!.toMillis();
+      }
+
       const preview = await previewCorrection(db, userId, actorId, {
         transactionId: correction.transactionId,
         categoryId: correction.setCategoryId,
         past: false,
         future: false,
+        expectedUpdateMillis: categoryExpectedMillis,
       });
       categoryOperationId = randomUUID();
       await applyCorrection(db, userId, actorId, preview.proposalId, categoryOperationId);
       appliedFields.push('category');
     } catch (err) {
-      if (hasDirect && directAfter) {
-        const expected = directAfter;
-        await db
-          .runTransaction(async (tx) => {
-            const snap = await tx.get(ref);
-            if (!snap.exists) return;
-            const current = captureBefore(snap.data()!);
-            const rollback: Record<string, unknown> = {};
-            if (
-              appliedFields.includes('splits') &&
-              current.isSplit === expected.isSplit &&
-              sameJsonValue(current.splits, expected.splits)
-            ) {
-              rollback.isSplit = before.isSplit;
-              rollback.splits = before.splits;
-            }
-            if (appliedFields.includes('tags') && sameJsonValue(current.tags, expected.tags)) {
-              rollback.tags = before.tags;
-            }
-            if (appliedFields.includes('note') && current.note === expected.note) {
-              rollback.note = before.note;
-            }
-            if (
-              appliedFields.includes('reimbursement') &&
-              sameJsonValue(current.reimbursement, expected.reimbursement)
-            ) {
-              rollback.reimbursement = before.reimbursement;
-            }
-            if (Object.keys(rollback).length > 0) {
-              rollback.updatedAt = FieldValue.serverTimestamp();
-              tx.update(ref, rollback);
-            }
-          })
-          .catch((rollbackErr) => {
-            console.error(
-              `Bridge write: failed to roll back direct fields for ${correction.transactionId}:`,
-              rollbackErr
-            );
-          });
+      await rollbackDirectFields();
+      if (isStalePreviewError(err)) {
+        throw new BridgeStaleError(correction.transactionId);
       }
       throw err;
     }

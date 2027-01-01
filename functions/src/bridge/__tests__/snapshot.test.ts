@@ -5,12 +5,7 @@ vi.mock('../../shared/memoryManager.js', () => ({
   loadAdvisorMemory: vi.fn().mockResolvedValue(null),
 }));
 
-import { buildSnapshot, lockTimestampIso, SNAPSHOT_WINDOW_DAYS } from '../snapshot.js';
-import {
-  amsterdamDayKey,
-  amsterdamStartOfDay,
-  shiftDayKey,
-} from '../../shared/amsterdamTime.js';
+import { buildSnapshot, lockTimestampIso } from '../snapshot.js';
 
 describe('lockTimestampIso', () => {
   it('floors the updateTime to the millisecond, matching updateTime.toMillis()', () => {
@@ -151,11 +146,9 @@ describe('buildSnapshot', () => {
     // Snapshot date is Amsterdam calendar day (July 1, not UTC June 30).
     expect(snapshot.date).toBe('2026-07-01');
 
-    // Window start must be Amsterdam midnight 90 days before 2026-07-01.
-    const expectedWindowStart = amsterdamStartOfDay(
-      shiftDayKey(amsterdamDayKey(now), -SNAPSHOT_WINDOW_DAYS)
-    );
-    expect(getCapturedWindowStart()?.toISOString()).toBe(expectedWindowStart.toISOString());
+    // Window start must be Amsterdam midnight 90 days before 2026-07-01
+    // (2026-04-02 00:00:00 CEST = 2026-04-01T22:00:00.000Z).
+    expect(getCapturedWindowStart()?.toISOString()).toBe('2026-04-01T22:00:00.000Z');
 
     // Parent-category budget must include subcategory rollup (42.5), excluding June 30 23:55 CEST.
     const foodBudget = snapshot.context.budgets.find((b) => b.id === 'b-food');
