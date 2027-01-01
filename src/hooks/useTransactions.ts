@@ -2,14 +2,17 @@ import { useMemo } from 'react';
 import { useQuery, useInfiniteQuery, type InfiniteData } from '@tanstack/react-query';
 import {
   collection,
+  doc,
   query,
   orderBy,
   getCountFromServer,
+  getDoc,
   getDocs,
   limit,
   startAfter,
   Timestamp,
   where,
+  type DocumentSnapshot,
   type QueryConstraint,
   type QueryDocumentSnapshot,
 } from 'firebase/firestore';
@@ -207,8 +210,10 @@ function toDate(value: Timestamp | string | null | undefined): Date | null {
   return new Date(value);
 }
 
-// Transform Firestore data to Transaction type
-function transformTransaction(docSnap: QueryDocumentSnapshot): Transaction {
+// Transform Firestore data to Transaction type. Accepts any document
+// snapshot (list queries hand in QueryDocumentSnapshots; the single-doc
+// fetch in useTransaction hands in a plain DocumentSnapshot).
+export function transformTransaction(docSnap: DocumentSnapshot): Transaction {
   const data = docSnap.data() as TransactionDocument;
   return {
     id: docSnap.id,
@@ -446,6 +451,32 @@ export function useInfiniteTransactions(filters: TransactionFilters = {}) {
     hasNextPage: result.hasNextPage,
     isFetchingNextPage: result.isFetchingNextPage,
   };
+}
+
+/**
+ * Fetch a single transaction by id, straight from its document.
+ *
+ * The Transactions page resolves `?id=` deep links against the paginated
+ * list, but that only covers already-loaded pages — a link to an older
+ * transaction would never open the edit sheet. This hook is the fallback:
+ * the page enables it only when the id is not in the loaded window. Returns
+ * null when the document does not exist, so a stale or mistyped link simply
+ * leaves the sheet closed instead of crashing.
+ */
+export function useTransaction(id: string | null) {
+  const { dataOwnerId } = useAuth();
+
+  return useQuery({
+    queryKey: queryKeys.transactions.detail(dataOwnerId ?? '', id ?? ''),
+    queryFn: async (): Promise<Transaction | null> => {
+      if (!dataOwnerId || !id) return null;
+
+      const snap = await getDoc(doc(db, 'users', dataOwnerId, 'transactions', id));
+      return snap.exists() ? transformTransaction(snap) : null;
+    },
+    enabled: !!dataOwnerId && !!id,
+    staleTime: 1000 * 60 * 5, // 5 min — explicit; matches the global default
+  });
 }
 
 /**

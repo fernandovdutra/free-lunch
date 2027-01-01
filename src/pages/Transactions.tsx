@@ -8,6 +8,7 @@ import { TransactionForm } from '@/components/transactions/TransactionForm';
 import { useCategories } from '@/hooks/useCategories';
 import {
   useInfiniteTransactions,
+  useTransaction,
   useCreateTransaction,
   useUpdateTransaction,
   type TransactionFilters as Filters,
@@ -208,10 +209,20 @@ export function Transactions() {
   const createMutation = useCreateTransaction();
   const updateMutation = useUpdateTransaction();
 
-  const editingTransaction = useMemo(
+  const listedTransaction = useMemo(
     () => (editId ? transactions.find((t) => t.id === editId) ?? null : null),
     [editId, transactions]
   );
+
+  // A deep link can point at a transaction outside the loaded pages (the
+  // list fetches one page at a time), so when the id isn't in the loaded
+  // window, fetch that one document directly. The list copy wins when both
+  // exist: it's the fresher, filter-consistent one.
+  const { data: fetchedTransaction } = useTransaction(
+    editId && !listedTransaction ? editId : null
+  );
+
+  const editingTransaction = listedTransaction ?? fetchedTransaction ?? null;
 
   const months = useMemo(() => groupByMonthThenDay(transactions), [transactions]);
 
