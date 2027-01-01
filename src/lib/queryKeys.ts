@@ -81,6 +81,10 @@ export const queryKeys = {
     /** Paginated (InfiniteData) variant — distinct namespace, same filters. */
     infinite: (uid: string, filters: TransactionServerFilters) =>
       ['transactions', uid, 'infinite', serializeServerFilters(filters)] as const,
+    /** Single transaction by id — resolves `?id=` deep links that fall
+     * outside the loaded list pages. Lives under the `transactions` prefix
+     * so {@link invalidateFinancialData} refreshes it after any mutation. */
+    detail: (uid: string, id: string) => ['transactions', uid, 'detail', id] as const,
     matchingCountRoot: ['matchingTransactionsCount'] as const,
     matchingCount: (uid: string, counterparty: string | null) =>
       ['matchingTransactionsCount', uid, counterparty] as const,
