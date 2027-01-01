@@ -159,6 +159,37 @@ describe('parseCorrectionsFile', () => {
     }
   });
 
+  it('trims approvedBy and approvedVia and rejects whitespace-only values', () => {
+    const padded = {
+      approvedBy: '  Fernando  ',
+      approvedVia: '  chat \t',
+      approvedAt: '2027-01-01T12:00:00.000Z',
+    };
+    const okResult = parseCorrectionsFile({ ...fileWith([validCorrection]), approval: padded });
+    expect(okResult.ok).toBe(true);
+    if (okResult.ok) {
+      expect(okResult.approval).toEqual({
+        approvedBy: 'Fernando',
+        approvedVia: 'chat',
+        approvedAt: '2027-01-01T12:00:00.000Z',
+      });
+      expect(okResult.approvalError).toBeNull();
+    }
+
+    const blankCases = [
+      { approvedBy: '   ', approvedVia: 'chat', approvedAt: '2027-01-01T12:00:00.000Z' },
+      { approvedBy: 'Fernando', approvedVia: '\t \n', approvedAt: '2027-01-01T12:00:00.000Z' },
+    ];
+    for (const approval of blankCases) {
+      const res = parseCorrectionsFile({ ...fileWith([validCorrection]), approval });
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.approval).toBeNull();
+        expect(res.approvalError).toBeTruthy();
+      }
+    }
+  });
+
   it('never accepts a malformed approval block, but still parses the file', () => {
     const malformed: unknown[] = [
       { approvedBy: '', approvedVia: 'chat', approvedAt: '2027-01-01T12:00:00.000Z' },

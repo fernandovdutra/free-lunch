@@ -25,7 +25,7 @@ function protectedDecision(data: FirebaseFirestore.DocumentData): boolean {
     data.isTransfer === true || data.isExcluded === true || data.excludeFromTotals === true ||
     (typeof data.categoryId === 'string' && data.categoryId.startsWith('transfer'));
 }
-function validCurrent(data: FirebaseFirestore.DocumentData): boolean {
+export function validCurrent(data: FirebaseFirestore.DocumentData): boolean {
   return !data.isSplit && !(data.splits?.length > 0) && !data.isTransfer &&
     !(typeof data.categoryId === 'string' && data.categoryId.startsWith('transfer'));
 }

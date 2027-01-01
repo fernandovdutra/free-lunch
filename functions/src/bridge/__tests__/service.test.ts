@@ -8,29 +8,51 @@ vi.mock('firebase-admin/firestore', () => ({
     increment: vi.fn((n: number) => `__INC_${n}__`),
   },
   Timestamp: {
-    fromDate: vi.fn((d: Date) => ({ toDate: () => d })),
-    now: vi.fn(() => ({ toDate: () => new Date() })),
+    fromDate: vi.fn((d: Date) => ({ toDate: () => d, toMillis: () => d.getTime() })),
+    fromMillis: vi.fn((ms: number) => ({ toDate: () => new Date(ms), toMillis: () => ms })),
+    now: vi.fn(() => ({ toDate: () => new Date(), toMillis: () => Date.now() })),
   },
 }));
 
+const commandServiceSpy = vi.hoisted(() => ({
+  actors: [] as string[],
+  failPreviewOnce: false,
+}));
+
 // Stand-in for the categorization command service, mimicking the contract
-// transactionWrites relies on: preview rejects split/missing transactions,
-// apply stamps categorySource 'manual' + a categorization block carrying the
-// operationId (as the real applyCorrection does).
+// transactionWrites relies on: preview rejects split/transfer/missing
+// transactions, apply stamps categorySource 'manual' + a categorization block
+// carrying the operationId (as the real applyCorrection does).
 vi.mock('../../categorization/commandService.js', () => ({
+  validCurrent: (data: Record<string, unknown>) =>
+    !data.isSplit &&
+    !((data.splits as unknown[] | undefined)?.length ?? 0) &&
+    !data.isTransfer &&
+    !(typeof data.categoryId === 'string' && data.categoryId.startsWith('transfer')),
   previewCorrection: async (
     db: Firestore,
     userId: string,
-    _actor: string,
+    actor: string,
     input: { transactionId: string; categoryId: string | null }
   ) => {
+    commandServiceSpy.actors.push(`preview:${actor}`);
+    if (commandServiceSpy.failPreviewOnce) {
+      commandServiceSpy.failPreviewOnce = false;
+      throw new Error('Injected preview failure');
+    }
     const snap = await db
       .collection('users')
       .doc(userId)
       .collection('transactions')
       .doc(input.transactionId)
       .get();
-    if (!snap.exists || snap.data()?.isSplit) {
+    const data = snap.data();
+    if (
+      !snap.exists ||
+      data?.isSplit ||
+      data?.isTransfer ||
+      (typeof data?.categoryId === 'string' && data.categoryId.startsWith('transfer'))
+    ) {
       throw new Error('Transaction missing or split/structural');
     }
     return { proposalId: `prop:${input.transactionId}:${input.categoryId ?? 'null'}` };
@@ -38,10 +60,11 @@ vi.mock('../../categorization/commandService.js', () => ({
   applyCorrection: async (
     db: Firestore,
     userId: string,
-    _actor: string,
+    actor: string,
     proposalId: string,
     operationId: string
   ) => {
+    commandServiceSpy.actors.push(`apply:${actor}`);
     const [, transactionId, rawCategory] = proposalId.split(':');
     const categoryId = rawCategory === 'null' ? null : rawCategory;
     await db
@@ -65,7 +88,10 @@ import {
   approveBridgeCorrection,
   rejectBridgeCorrection,
   undoBridgeCorrection,
+  isBridgeFileProcessed,
+  recordBridgeFileProcessed,
 } from '../service.js';
+import { applyTransactionChanges } from '../transactionWrites.js';
 
 // ---------------------------------------------------------------------------
 // Fake Firestore with Firestore-like updateTime semantics: every write bumps
@@ -119,6 +145,10 @@ function createFakeDb(seed: Record<string, Record<string, unknown>> = {}) {
       set: async (data: Record<string, unknown>, opts?: { merge?: boolean }) =>
         applyWrite(path, data, opts?.merge === true),
       update: async (data: Record<string, unknown>) => applyWrite(path, data, true),
+      delete: async () => {
+        store.delete(path);
+        updateMillis.set(path, nextMillis());
+      },
     };
   }
 
@@ -182,6 +212,8 @@ function createFakeDb(seed: Record<string, Record<string, unknown>> = {}) {
     };
   }
 
+  let retryNextTransactionOnce = false;
+
   const db = {
     collection: (name: string) => makeCollection(name),
     batch: () => makeBatch(),
@@ -190,18 +222,30 @@ function createFakeDb(seed: Record<string, Record<string, unknown>> = {}) {
         get: (ref: FakeDoc) => Promise<unknown>;
         update: (ref: FakeDoc, data: Record<string, unknown>) => void;
         set: (ref: FakeDoc, data: Record<string, unknown>) => void;
+        delete: (ref: FakeDoc) => void;
       }) => Promise<T>
     ) => {
-      const writes: Array<() => Promise<void>> = [];
-      const result = await callback({
-        get: (ref) => (ref.get as () => Promise<unknown>)(),
-        update: (ref, data) => {
-          writes.push(() => (ref.update as (d: unknown) => Promise<void>)(data));
-        },
-        set: (ref, data) => {
-          writes.push(() => (ref.set as (d: unknown) => Promise<void>)(data));
-        },
-      });
+      const runOnce = async () => {
+        const writes: Array<() => Promise<void>> = [];
+        const result = await callback({
+          get: (ref) => (ref.get as () => Promise<unknown>)(),
+          update: (ref, data) => {
+            writes.push(() => (ref.update as (d: unknown) => Promise<void>)(data));
+          },
+          set: (ref, data) => {
+            writes.push(() => (ref.set as (d: unknown) => Promise<void>)(data));
+          },
+          delete: (ref) => {
+            writes.push(() => (ref.delete as () => Promise<void>)());
+          },
+        });
+        return { result, writes };
+      };
+      if (retryNextTransactionOnce) {
+        retryNextTransactionOnce = false;
+        await runOnce(); // discard first attempt's writes, simulating Firestore retry
+      }
+      const { result, writes } = await runOnce();
       for (const write of writes) await write();
       return result;
     },
@@ -213,6 +257,9 @@ function createFakeDb(seed: Record<string, Record<string, unknown>> = {}) {
     isoOf: (path: string) => new Date(updateMillis.get(path) ?? BASE_MILLIS).toISOString(),
     millisOf: (path: string) => updateMillis.get(path) ?? BASE_MILLIS,
     bump: (path: string) => updateMillis.set(path, nextMillis()),
+    retryNextTransaction: () => {
+      retryNextTransactionOnce = true;
+    },
   };
 }
 
@@ -842,5 +889,287 @@ describe('reimbursement corrections', () => {
     const conflict = await undoBridgeCorrection(fake.db, UID, 'r-2');
     expect(conflict).toMatchObject({ status: 'applied', conflict: true });
     expect(fake.store.get(TXN_MARKED)?.reimbursement).toMatchObject({ note: 'manual' });
+  });
+});
+
+describe('Track 1 hardening: validation, transaction safety, races, actor attribution, and bounded state', () => {
+  it('rejects setCategoryId on split and transfer transactions at import time', async () => {
+    const fake = createFakeDb({
+      [`users/${UID}/transactions/t-split`]: {
+        amount: -50,
+        isSplit: true,
+        splits: [
+          { amount: 25, categoryId: 'groceries', note: null },
+          { amount: 25, categoryId: 'household', note: null },
+        ],
+        categoryId: null,
+        date: { toDate: () => new Date('2026-12-30T10:00:00.000Z') },
+      },
+      [`users/${UID}/transactions/t-transfer-flag`]: {
+        amount: -100,
+        isSplit: false,
+        splits: null,
+        isTransfer: true,
+        categoryId: null,
+        date: { toDate: () => new Date('2026-12-30T10:00:00.000Z') },
+      },
+      [`users/${UID}/transactions/t-transfer-cat`]: {
+        amount: -100,
+        isSplit: false,
+        splits: null,
+        categoryId: 'transfer-internal',
+        date: { toDate: () => new Date('2026-12-30T10:00:00.000Z') },
+      },
+      [CAT_GROCERIES]: { name: 'Groceries', parentId: null },
+    });
+
+    const summary = await importCorrectionsContent(fake.db, UID, source, {
+      schemaVersion: 1,
+      kind: 'free-lunch-corrections',
+      corrections: [
+        {
+          correctionId: 'v-1',
+          transactionId: 't-split',
+          expectedUpdatedAt: fake.isoOf(`users/${UID}/transactions/t-split`),
+          setCategoryId: 'groceries',
+          reason: 'split txn',
+          confidence: 0.9,
+        },
+        {
+          correctionId: 'v-2',
+          transactionId: 't-transfer-flag',
+          expectedUpdatedAt: fake.isoOf(`users/${UID}/transactions/t-transfer-flag`),
+          setCategoryId: 'groceries',
+          reason: 'transfer flag',
+          confidence: 0.9,
+        },
+        {
+          correctionId: 'v-3',
+          transactionId: 't-transfer-cat',
+          expectedUpdatedAt: fake.isoOf(`users/${UID}/transactions/t-transfer-cat`),
+          setCategoryId: 'groceries',
+          reason: 'transfer category',
+          confidence: 0.9,
+        },
+      ],
+    });
+
+    expect(summary).toMatchObject({ created: 3, rejected: 3, pending: 0 });
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/v-1`)?.statusReason).toBe('transaction_is_split');
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/v-2`)?.statusReason).toBe('transaction_is_transfer');
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/v-3`)?.statusReason).toBe('transaction_is_transfer');
+  });
+
+  it('rejects setSplits on reimbursed transactions, setReimbursement on income, and overwriting/clearing bundled allocations', async () => {
+    const fake = seedWithReimbursements();
+    const TXN_BUNDLED = `users/${UID}/transactions/t-bundled`;
+    fake.store.set(TXN_BUNDLED, {
+      description: 'Bundled expense',
+      amount: -80,
+      isSplit: false,
+      splits: null,
+      reimbursement: {
+        type: 'work',
+        status: 'cleared',
+        note: null,
+        linkedTransactionId: null,
+        allocations: [{ expenseTransactionId: 'e1', amount: 80 }],
+        unallocatedAmount: 0,
+        clearedAt: null,
+      },
+      date: { toDate: () => new Date('2026-12-30T10:00:00.000Z') },
+    });
+
+    const summary = await importCorrectionsContent(fake.db, UID, source, {
+      schemaVersion: 1,
+      kind: 'free-lunch-corrections',
+      corrections: [
+        {
+          correctionId: 'g-1',
+          transactionId: 't3',
+          expectedUpdatedAt: fake.isoOf(TXN_MARKED),
+          setSplits: [
+            { amount: 10, categoryId: 'groceries' },
+            { amount: 10, categoryId: 'household' },
+          ],
+          reason: 'split reimbursed',
+          confidence: 0.9,
+        },
+        {
+          correctionId: 'g-2',
+          transactionId: 't2',
+          expectedUpdatedAt: fake.isoOf(TXN_INCOME),
+          setReimbursement: { type: 'work', status: 'pending' },
+          reason: 'income reimburse',
+          confidence: 0.9,
+        },
+        {
+          correctionId: 'g-3',
+          transactionId: 't-bundled',
+          expectedUpdatedAt: fake.isoOf(TXN_BUNDLED),
+          setReimbursement: { type: 'work', status: 'pending' },
+          reason: 'overwrite bundled',
+          confidence: 0.9,
+        },
+        {
+          correctionId: 'g-4',
+          transactionId: 't-bundled',
+          expectedUpdatedAt: fake.isoOf(TXN_BUNDLED),
+          clearReimbursement: true,
+          reason: 'clear bundled',
+          confidence: 0.9,
+        },
+      ],
+    });
+
+    expect(summary).toMatchObject({ created: 4, rejected: 4, pending: 0 });
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/g-1`)?.statusReason).toBe('transaction_is_reimbursed');
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/g-2`)?.statusReason).toBe('transaction_not_expense');
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/g-3`)?.statusReason).toBe('bundled_reimbursement_not_supported');
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/g-4`)?.statusReason).toBe('bundled_reimbursement_not_supported');
+  });
+
+  it('does not duplicate appliedFields when db.runTransaction retries', async () => {
+    const fake = seed();
+    fake.retryNextTransaction();
+    const result = await applyTransactionChanges(
+      fake.db,
+      UID,
+      {
+        correctionId: 'retry-1',
+        transactionId: 't1',
+        expectedUpdatedAt: fake.isoOf(TXN),
+        setNote: 'updated',
+        addTags: ['work'],
+        reason: 'retry test',
+        confidence: 0.9,
+      },
+      fake.millisOf(TXN)
+    );
+    expect(result.appliedFields).toEqual(['tags', 'note']);
+  });
+
+  it('rolls back direct fields and leaves no unaudited partial write if previewCorrection fails', async () => {
+    const fake = seed();
+    await importCorrectionsContent(fake.db, UID, source, correctionsFile(fake, [
+      {
+        correctionId: 'partial-1',
+        transactionId: 't1',
+        setNote: 'should rollback',
+        addTags: ['temp-tag'],
+        setCategoryId: 'groceries',
+      },
+    ]));
+    commandServiceSpy.failPreviewOnce = true;
+
+    await expect(approveBridgeCorrection(fake.db, UID, 'partial-1')).rejects.toThrow(
+      'Injected preview failure'
+    );
+    expect(fake.store.get(TXN)?.note).toBeNull();
+    expect(fake.store.get(TXN)?.tags).toEqual(['weekly']);
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/partial-1`)?.status).toBe('failed');
+    expect(fake.store.has(`users/${UID}/bridgeOperations/partial-1`)).toBe(false);
+  });
+
+  it('never overwrites an already-applied item to stale during a concurrent approve race', async () => {
+    const fake = seed();
+    await importCorrectionsContent(fake.db, UID, source, correctionsFile(fake, [
+      { correctionId: 'race-1', transactionId: 't1', setNote: 'winner' },
+    ]));
+
+    // Run two approvals concurrently: the first commits and bumps updateTime,
+    // the second hits BridgeStaleError and must observe status === 'applied'.
+    const [r1, r2] = await Promise.all([
+      approveBridgeCorrection(fake.db, UID, 'race-1'),
+      approveBridgeCorrection(fake.db, UID, 'race-1'),
+    ]);
+
+    expect(r1).toEqual({ correctionId: 'race-1', status: 'applied' });
+    expect(r2).toEqual({ correctionId: 'race-1', status: 'applied' });
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/race-1`)?.status).toBe('applied');
+    expect(fake.store.get(TXN)?.note).toBe('winner');
+  });
+
+  it('does not add rejected or stale items to seenTransactions so a later valid item for the same transaction queues', async () => {
+    const fake = seed();
+    const summary = await importCorrectionsContent(fake.db, UID, source, {
+      schemaVersion: 1,
+      kind: 'free-lunch-corrections',
+      corrections: [
+        {
+          correctionId: 's-1',
+          transactionId: 't1',
+          expectedUpdatedAt: fake.isoOf(TXN),
+          setCategoryId: 'nonexistent',
+          reason: 'bad category',
+          confidence: 0.5,
+        },
+        {
+          correctionId: 's-2',
+          transactionId: 't1',
+          expectedUpdatedAt: '2020-01-01T00:00:00.000Z',
+          setNote: 'stale note',
+          reason: 'stale',
+          confidence: 0.5,
+        },
+        {
+          correctionId: 's-3',
+          transactionId: 't1',
+          expectedUpdatedAt: fake.isoOf(TXN),
+          setNote: 'valid note',
+          reason: 'valid',
+          confidence: 0.9,
+        },
+      ],
+    });
+    expect(summary).toMatchObject({ created: 3, rejected: 1, stale: 1, pending: 1 });
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/s-3`)?.status).toBe('pending');
+  });
+
+  it('attributes actorId across approve, reject, undo, and categorization commandService', async () => {
+    const fake = seed();
+    commandServiceSpy.actors.length = 0;
+
+    await importCorrectionsContent(fake.db, UID, source, correctionsFile(fake, [
+      { correctionId: 'act-1', transactionId: 't1', setCategoryId: 'groceries' },
+    ]));
+    await approveBridgeCorrection(fake.db, UID, 'act-1', 'editor-42');
+    expect(commandServiceSpy.actors).toEqual(['preview:editor-42', 'apply:editor-42']);
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/act-1`)?.decidedBy).toBe('editor-42');
+    expect(fake.store.get(`users/${UID}/bridgeOperations/act-1`)?.actorId).toBe('editor-42');
+
+    await undoBridgeCorrection(fake.db, UID, 'act-1', 'editor-42');
+    expect(fake.store.get(`users/${UID}/bridgeOperations/act-1`)?.undoneBy).toBe('editor-42');
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/act-1`)?.undoneBy).toBe('editor-42');
+
+    await importCorrectionsContent(fake.db, UID, source, correctionsFile(fake, [
+      { correctionId: 'act-2', transactionId: 't1', setNote: 'reject me' },
+    ]));
+    await rejectBridgeCorrection(fake.db, UID, 'act-2', 'editor-42');
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/act-2`)).toMatchObject({
+      status: 'rejected',
+      statusReason: 'rejected_by_editor',
+      decidedBy: 'editor-42',
+    });
+  });
+
+  it('stores processed Drive files in per-file subcollection docs while reading legacy map entries', async () => {
+    const fake = createFakeDb({
+      [`users/${UID}/bridgeState/main`]: {
+        processedFiles: { 'legacy-file-1': { fileName: 'old.json' } },
+      },
+    });
+    expect(await isBridgeFileProcessed(fake.db, UID, 'legacy-file-1')).toBe(true);
+    expect(await isBridgeFileProcessed(fake.db, UID, 'new-file-2')).toBe(false);
+
+    await recordBridgeFileProcessed(fake.db, UID, 'new-file-2', { fileName: 'new.json' });
+    expect(await isBridgeFileProcessed(fake.db, UID, 'new-file-2')).toBe(true);
+    // Stored as its own doc, NOT appended to bridgeState/main.processedFiles
+    expect(fake.store.has(`users/${UID}/bridgeState/main/processedFiles/new-file-2`)).toBe(true);
+    expect(
+      (fake.store.get(`users/${UID}/bridgeState/main`)?.processedFiles as Record<string, unknown>)?.[
+        'new-file-2'
+      ]
+    ).toBeUndefined();
   });
 });

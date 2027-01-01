@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 import { getBridgeConfig, type BridgeConfig } from '../bridge/config.js';
@@ -7,8 +8,10 @@ import {
   type BridgeDriveFile,
 } from '../bridge/drive.js';
 import {
+  acquireBridgeSnapshotPollLock,
   isBridgeFileProcessed,
   recordBridgeFileProcessed,
+  releaseBridgeSnapshotPollLock,
 } from '../bridge/service.js';
 import {
   runExportBridgeSnapshot,
@@ -21,33 +24,43 @@ const SINGLE_USER_ID = process.env.SINGLE_USER_ID ?? '';
 
 /**
  * Name of the Drive trigger file for an on-demand snapshot. Anyone (or any
- * AI) with write access to the bridge folder can drop this file in at any
- * time; the poller below picks it up within about a minute and runs the
- * snapshot export. The file's content is ignored.
+ * AI) with write access to the bridge folder can drop a new file with this
+ * name at any time; the poller below picks it up within about a minute and
+ * runs the snapshot export. The file's content is ignored.
+ *
+ * Note: overwriting an already-processed `request-snapshot.json` in place
+ * preserves its Drive file ID and `bridgeProcessed` appProperty and will NOT
+ * re-trigger a snapshot. Create a new file (or delete and recreate it) to
+ * request another snapshot.
  */
 export const SNAPSHOT_REQUEST_FILE_NAME = 'request-snapshot.json';
+
+const SNAPSHOT_POLL_LOCK_LEASE_MS = 5 * 60_000;
 
 /**
  * Honour an on-demand snapshot request, if one is waiting in the folder.
  *
  * Exactly-once semantics mirror the corrections import: a request counts
  * as done only once it is stamped in Drive (appProperties) AND recorded in
- * Firestore (`bridgeState`). At most one snapshot runs per poll —
- * duplicate request files are marked processed against that same snapshot
- * rather than triggering more. If the export itself fails, NOTHING is
- * marked, so the next poll retries the request.
+ * Firestore (`bridgeState/main/processedFiles/{fileId}`). At most one
+ * snapshot runs per poll — duplicate request files are marked processed
+ * against that same snapshot rather than triggering more, and a
+ * transactional lease (`bridgeState/snapshotLock`) prevents overlapping runs
+ * if a snapshot takes longer than the 60-second poll interval. If the export
+ * itself fails, NOTHING is marked, so the next poll retries the request.
  *
  * Returns the summary of the snapshot that ran, or null when no request
- * was waiting (or the export was skipped/failed and will be retried).
+ * was waiting, another run is already in flight, or the export was
+ * skipped/failed and will be retried.
  */
 export async function processBridgeSnapshotRequest(
   drive: BridgeDrive,
   db: Firestore,
   config: BridgeConfig
 ): Promise<BridgeSnapshotSummary | null> {
-  const requests = (await drive.listFiles(config.driveFolderId, 'request-snapshot')).filter(
-    (f) => f.name === SNAPSHOT_REQUEST_FILE_NAME && !f.processed
-  );
+  const requests = (
+    await drive.listFiles(config.driveFolderId, 'request-snapshot', { unprocessedOnly: true })
+  ).filter((f) => f.name === SNAPSHOT_REQUEST_FILE_NAME && !f.processed);
   if (requests.length === 0) return null;
 
   const waiting: BridgeDriveFile[] = [];
@@ -61,39 +74,57 @@ export async function processBridgeSnapshotRequest(
   }
   if (waiting.length === 0) return null;
 
-  let summary: BridgeSnapshotSummary | null;
-  try {
-    summary = await runExportBridgeSnapshot(drive, new Date());
-  } catch (err) {
-    console.error(
-      'Bridge snapshot poll: requested snapshot failed; leaving the request unprocessed for the next poll:',
-      err
-    );
-    return null;
-  }
-  if (!summary) {
-    console.error(
-      'Bridge snapshot poll: requested snapshot was skipped (bridge not configured); leaving the request unprocessed'
-    );
+  const runId = randomUUID();
+  const acquired = await acquireBridgeSnapshotPollLock(
+    db,
+    SINGLE_USER_ID,
+    runId,
+    SNAPSHOT_POLL_LOCK_LEASE_MS
+  );
+  if (!acquired) {
+    console.log('Bridge snapshot poll: another snapshot export is already in flight, skipping');
     return null;
   }
 
-  for (const file of waiting) {
-    await recordBridgeFileProcessed(db, SINGLE_USER_ID, file.id, {
-      fileName: file.name,
-      kind: 'snapshot_request',
-      snapshotFileId: summary.fileId,
-      snapshotFileName: summary.fileName,
-      snapshotDate: summary.date,
-      transactionCount: summary.transactionCount,
+  try {
+    let summary: BridgeSnapshotSummary | null;
+    try {
+      summary = await runExportBridgeSnapshot(drive, new Date());
+    } catch (err) {
+      console.error(
+        'Bridge snapshot poll: requested snapshot failed; leaving the request unprocessed for the next poll:',
+        err
+      );
+      return null;
+    }
+    if (!summary) {
+      console.error(
+        'Bridge snapshot poll: requested snapshot was skipped (bridge not configured); leaving the request unprocessed'
+      );
+      return null;
+    }
+
+    for (const file of waiting) {
+      await recordBridgeFileProcessed(db, SINGLE_USER_ID, file.id, {
+        fileName: file.name,
+        kind: 'snapshot_request',
+        snapshotFileId: summary.fileId,
+        snapshotFileName: summary.fileName,
+        snapshotDate: summary.date,
+        transactionCount: summary.transactionCount,
+      });
+      await drive.markProcessed(file.id);
+    }
+    console.log(
+      `Bridge snapshot poll: snapshot request honoured -> ${summary.fileName} ` +
+        `(${summary.transactionCount} transactions, ${waiting.length} request file(s) marked processed)`
+    );
+    return summary;
+  } finally {
+    await releaseBridgeSnapshotPollLock(db, SINGLE_USER_ID, runId).catch((err) => {
+      console.error('Bridge snapshot poll: failed to release snapshot poll lock:', err);
     });
-    await drive.markProcessed(file.id);
   }
-  console.log(
-    `Bridge snapshot poll: snapshot request honoured -> ${summary.fileName} ` +
-      `(${summary.transactionCount} transactions, ${waiting.length} request file(s) marked processed)`
-  );
-  return summary;
 }
 
 /**

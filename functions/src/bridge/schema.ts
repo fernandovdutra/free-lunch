@@ -169,9 +169,9 @@ export type BridgeReimbursement = z.infer<typeof reimbursementSchema>;
  */
 const approvalSchema = z.object({
   /** Who approved the file (e.g. "Fernando"). */
-  approvedBy: z.string().min(1).max(200),
+  approvedBy: z.string().trim().min(1).max(200),
   /** Where the approval happened (e.g. "chat"). */
-  approvedVia: z.string().min(1).max(200),
+  approvedVia: z.string().trim().min(1).max(200),
   /** When the approval happened (ISO timestamp). */
   approvedAt: z.string().datetime(),
 });

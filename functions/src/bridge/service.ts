@@ -1,9 +1,11 @@
-import { FieldValue, type Firestore } from 'firebase-admin/firestore';
+import { FieldValue, Timestamp, type Firestore } from 'firebase-admin/firestore';
 import { isAssignableCategory } from '../categorization/categoryRegistry.js';
+import { validCurrent } from '../categorization/commandService.js';
 import { parseCorrectionsFile, type BridgeCorrection } from './schema.js';
 import {
   applyTransactionChanges,
   captureBefore,
+  hasBundledReimbursement,
   BridgeStaleError,
   type TransactionBefore,
 } from './transactionWrites.js';
@@ -168,6 +170,12 @@ export async function importCorrectionsContent(
         // command service refuses split transactions). One or the other.
         status = 'rejected';
         statusReason = 'conflicting_fields';
+      } else if (correction.setCategoryId !== undefined && !validCurrent(data)) {
+        status = 'rejected';
+        statusReason =
+          data.isSplit === true || (Array.isArray(data.splits) && data.splits.length > 0)
+            ? 'transaction_is_split'
+            : 'transaction_is_transfer';
       } else if (
         correction.setCategoryId != null &&
         !categories.some((c) => c.id === correction.setCategoryId)
@@ -185,7 +193,10 @@ export async function importCorrectionsContent(
           (s) => !isAssignableCategory(s.categoryId, categories)
         );
         const splitTotal = correction.setSplits.reduce((sum, s) => sum + cents(s.amount), 0);
-        if (splitCategoryBad) {
+        if (data.reimbursement != null) {
+          status = 'rejected';
+          statusReason = 'transaction_is_reimbursed';
+        } else if (splitCategoryBad) {
           status = 'rejected';
           statusReason = 'unknown_category';
         } else if (splitTotal !== cents(Math.abs(data.amount ?? 0))) {
@@ -197,16 +208,26 @@ export async function importCorrectionsContent(
       if (status === 'pending' && correction.setReimbursement !== undefined) {
         // Reimbursement validation mirrors the guards the app's own
         // reimbursement writes enforce (useMarkAsReimbursable /
-        // recordReimbursement): no markings on split transactions, amounts
+        // recordReimbursement): no markings on split or non-expense
+        // transactions, never overwrite bundled allocations, amounts
         // cent-exact and never above the transaction amount, and a linked
         // transaction that actually exists.
         const r = correction.setReimbursement;
         if (correction.clearReimbursement !== undefined || correction.setSplits !== undefined) {
           status = 'rejected';
           statusReason = 'conflicting_fields';
-        } else if (data.isSplit === true) {
+        } else if (
+          data.isSplit === true ||
+          (Array.isArray(data.splits) && data.splits.length > 0)
+        ) {
           status = 'rejected';
           statusReason = 'transaction_is_split';
+        } else if ((data.amount ?? 0) >= 0) {
+          status = 'rejected';
+          statusReason = 'transaction_not_expense';
+        } else if (hasBundledReimbursement(data.reimbursement)) {
+          status = 'rejected';
+          statusReason = 'bundled_reimbursement_not_supported';
         } else if (
           r.amount !== undefined &&
           (Math.abs(Math.round(r.amount * 100) - r.amount * 100) > 0.000001 ||
@@ -225,13 +246,14 @@ export async function importCorrectionsContent(
             statusReason = 'unknown_linked_transaction';
           }
         }
-      } else if (
-        status === 'pending' &&
-        correction.clearReimbursement !== undefined &&
-        correction.setSplits !== undefined
-      ) {
-        status = 'rejected';
-        statusReason = 'conflicting_fields';
+      } else if (status === 'pending' && correction.clearReimbursement !== undefined) {
+        if (correction.setSplits !== undefined) {
+          status = 'rejected';
+          statusReason = 'conflicting_fields';
+        } else if (hasBundledReimbursement(data.reimbursement)) {
+          status = 'rejected';
+          statusReason = 'bundled_reimbursement_not_supported';
+        }
       }
 
       if (status === 'pending' && seenTransactions.has(correction.transactionId)) {
@@ -249,7 +271,9 @@ export async function importCorrectionsContent(
         }
       }
     }
-    seenTransactions.add(correction.transactionId);
+    if (status === 'pending') {
+      seenTransactions.add(correction.transactionId);
+    }
 
     const proposed: Record<string, unknown> = {};
     if (correction.setCategoryId !== undefined) proposed.setCategoryId = correction.setCategoryId;
@@ -366,14 +390,20 @@ async function getQueueItem(db: Firestore, ownerId: string, correctionId: string
   return { ref, data: snap.data()! };
 }
 
-export async function rejectBridgeCorrection(db: Firestore, ownerId: string, correctionId: string) {
+export async function rejectBridgeCorrection(
+  db: Firestore,
+  ownerId: string,
+  correctionId: string,
+  actorId: string = ownerId
+) {
   const { ref, data } = await getQueueItem(db, ownerId, correctionId);
   if (data.status !== 'pending') {
     throw new Error(`Correction is not pending (status: ${data.status})`);
   }
   await ref.update({
     status: 'rejected',
-    statusReason: 'rejected_by_owner',
+    statusReason: actorId === ownerId ? 'rejected_by_owner' : 'rejected_by_editor',
+    decidedBy: actorId,
     decidedAt: FieldValue.serverTimestamp(),
     updatedAt: FieldValue.serverTimestamp(),
   });
@@ -389,7 +419,12 @@ export async function rejectBridgeCorrection(db: Firestore, ownerId: string, cor
  * (`transactionWrites.ts`). Re-checks the optimistic lock at apply time: a
  * transaction that changed since import is parked as `stale`, never forced.
  */
-export async function approveBridgeCorrection(db: Firestore, ownerId: string, correctionId: string) {
+export async function approveBridgeCorrection(
+  db: Firestore,
+  ownerId: string,
+  correctionId: string,
+  actorId: string = ownerId
+) {
   const { ref, data } = await getQueueItem(db, ownerId, correctionId);
   if (data.status === 'applied') return { correctionId, status: 'applied' };
   if (data.status !== 'pending') {
@@ -422,12 +457,19 @@ export async function approveBridgeCorrection(db: Firestore, ownerId: string, co
   const expectedMillis = Date.parse(correction.expectedUpdatedAt);
 
   try {
-    const applied = await applyTransactionChanges(db, ownerId, correction, expectedMillis);
+    const applied = await applyTransactionChanges(
+      db,
+      ownerId,
+      correction,
+      expectedMillis,
+      actorId
+    );
     const owner = ownerRoot(db, ownerId);
     const batch = db.batch();
     batch.set(owner.collection('bridgeOperations').doc(correctionId), {
       correctionId,
       transactionId: correction.transactionId,
+      actorId,
       status: 'applied',
       before: applied.before,
       after: applied.after,
@@ -439,6 +481,7 @@ export async function approveBridgeCorrection(db: Firestore, ownerId: string, co
     batch.update(ref, {
       status: 'applied',
       statusReason: null,
+      decidedBy: actorId,
       decidedAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
     });
@@ -446,19 +489,41 @@ export async function approveBridgeCorrection(db: Firestore, ownerId: string, co
     return { correctionId, status: 'applied' };
   } catch (err) {
     if (err instanceof BridgeStaleError) {
-      await ref.update({
-        status: 'stale',
-        statusReason: 'stale_updated_at',
-        updatedAt: FieldValue.serverTimestamp(),
+      // Guard against a concurrent approveBridgeCorrection race: if another
+      // caller already applied this item, never overwrite it to `stale`.
+      const finalStatus = await db.runTransaction(async (tx) => {
+        const fresh = await tx.get(ref);
+        const currentStatus = fresh.data()?.status as BridgeCorrectionStatus | undefined;
+        if (currentStatus === 'applied') return 'applied' as const;
+        if (currentStatus === 'pending') {
+          tx.update(ref, {
+            status: 'stale',
+            statusReason: 'stale_updated_at',
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+          return 'stale' as const;
+        }
+        return currentStatus ?? ('stale' as const);
       });
-      return { correctionId, status: 'stale' };
+      return { correctionId, status: finalStatus };
     }
     const message = err instanceof Error ? err.message : 'Unknown error';
-    await ref.update({
-      status: 'failed',
-      statusReason: message,
-      updatedAt: FieldValue.serverTimestamp(),
+    const finalStatus = await db.runTransaction(async (tx) => {
+      const fresh = await tx.get(ref);
+      const currentStatus = fresh.data()?.status as BridgeCorrectionStatus | undefined;
+      if (currentStatus === 'applied') return 'applied' as const;
+      if (currentStatus === 'pending') {
+        tx.update(ref, {
+          status: 'failed',
+          statusReason: message,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      }
+      return currentStatus ?? ('failed' as const);
     });
+    if (finalStatus === 'applied') {
+      return { correctionId, status: 'applied' };
+    }
     throw err;
   }
 }
@@ -473,7 +538,12 @@ function sameValue(a: unknown, b: unknown): boolean {
  * (the same conflict rule `undoCorrection` uses). A transaction edited since
  * is left untouched and reported as a conflict.
  */
-export async function undoBridgeCorrection(db: Firestore, ownerId: string, correctionId: string) {
+export async function undoBridgeCorrection(
+  db: Firestore,
+  ownerId: string,
+  correctionId: string,
+  actorId: string = ownerId
+) {
   const owner = ownerRoot(db, ownerId);
   const opRef = owner.collection('bridgeOperations').doc(correctionId);
   const opSnap = await opRef.get();
@@ -536,9 +606,14 @@ export async function undoBridgeCorrection(db: Firestore, ownerId: string, corre
   }
 
   const batch = db.batch();
-  batch.update(opRef, { status: 'undone', undoneAt: FieldValue.serverTimestamp() });
+  batch.update(opRef, {
+    status: 'undone',
+    undoneBy: actorId,
+    undoneAt: FieldValue.serverTimestamp(),
+  });
   batch.update(owner.collection('bridgeCorrections').doc(correctionId), {
     status: 'undone',
+    undoneBy: actorId,
     updatedAt: FieldValue.serverTimestamp(),
   });
   await batch.commit();
@@ -549,16 +624,30 @@ export async function undoBridgeCorrection(db: Firestore, ownerId: string, corre
 // Importer bookkeeping (bridgeState)
 // ---------------------------------------------------------------------------
 
+/**
+ * Check whether a Drive file ID has already been processed. Checks the
+ * bounded per-file doc (`bridgeState/main/processedFiles/{fileId}`) first,
+ * falling back to the legacy `bridgeState/main.processedFiles` map for files
+ * recorded before the subcollection migration.
+ */
 export async function isBridgeFileProcessed(
   db: Firestore,
   ownerId: string,
   fileId: string
 ): Promise<boolean> {
-  const snap = await ownerRoot(db, ownerId).collection('bridgeState').doc('main').get();
-  const processed = snap.data()?.processedFiles as Record<string, unknown> | undefined;
+  const stateRef = ownerRoot(db, ownerId).collection('bridgeState').doc('main');
+  const fileSnap = await stateRef.collection('processedFiles').doc(fileId).get();
+  if (fileSnap.exists) return true;
+  const legacySnap = await stateRef.get();
+  const processed = legacySnap.data()?.processedFiles as Record<string, unknown> | undefined;
   return !!processed && fileId in processed;
 }
 
+/**
+ * Record a processed Drive file as its own document under
+ * `bridgeState/main/processedFiles/{fileId}` so `bridgeState/main` never
+ * grows unboundedly toward Firestore's 1 MiB document limit.
+ */
 export async function recordBridgeFileProcessed(
   db: Firestore,
   ownerId: string,
@@ -568,13 +657,59 @@ export async function recordBridgeFileProcessed(
   await ownerRoot(db, ownerId)
     .collection('bridgeState')
     .doc('main')
-    .set(
-      {
-        processedFiles: { [fileId]: { ...outcome, at: FieldValue.serverTimestamp() } },
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
+    .collection('processedFiles')
+    .doc(fileId)
+    .set({
+      fileId,
+      ...outcome,
+      at: FieldValue.serverTimestamp(),
+    });
+}
+
+/**
+ * Acquire a transactional lease for `pollBridgeSnapshotRequests` so a run
+ * lasting >60s cannot overlap with the next 1-minute scheduled invocation.
+ */
+export async function acquireBridgeSnapshotPollLock(
+  db: Firestore,
+  ownerId: string,
+  runId: string,
+  leaseMs = 5 * 60_000,
+  nowMs = Date.now()
+): Promise<boolean> {
+  const lockRef = ownerRoot(db, ownerId).collection('bridgeState').doc('snapshotLock');
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(lockRef);
+    const data = snap.data();
+    const expiresAtMs = data?.expiresAt?.toMillis?.() ?? 0;
+    if (snap.exists && expiresAtMs > nowMs && data?.runId !== runId) {
+      return false;
+    }
+    tx.set(lockRef, {
+      runId,
+      acquiredAt: FieldValue.serverTimestamp(),
+      expiresAt: Timestamp.fromMillis(nowMs + leaseMs),
+    });
+    return true;
+  });
+}
+
+/**
+ * Release the snapshot poll lease if still owned by `runId` (so a slow run
+ * whose lease expired cannot clear a newer run's lock).
+ */
+export async function releaseBridgeSnapshotPollLock(
+  db: Firestore,
+  ownerId: string,
+  runId: string
+): Promise<void> {
+  const lockRef = ownerRoot(db, ownerId).collection('bridgeState').doc('snapshotLock');
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(lockRef);
+    if (snap.exists && snap.data()?.runId === runId) {
+      tx.delete(lockRef);
+    }
+  });
 }
 
 export async function recordBridgeSnapshot(

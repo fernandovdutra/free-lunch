@@ -4,12 +4,15 @@ Path two of the Free Lunch AI bridge: instead of an MCP connection, Free
 Lunch and an external AI exchange files in a Google Drive folder.
 
 - **Snapshot** (Free Lunch → AI): `exportBridgeSnapshot` runs daily at
-  06:30 Europe/Amsterdam and uploads `snapshot-YYYY-MM-DD.json` — a
-  versioned JSON document with the full category list, the last 90 days of
-  transactions (including `id`, `tags`, `note`, and an `updatedAt`
-  optimistic-lock token per transaction), plus budgets, goals, advisor
-  memory and bank-connection status as context. Snapshots older than the
-  retention window (default 30 days) are deleted by the same job.
+  06:30 Europe/Amsterdam and updates the pre-created `snapshot-latest.json`
+  file in place — a versioned JSON document with the full category list,
+  the last 90 days of transactions (including `id`, `tags`, `note`, and an
+  `updatedAt` optimistic-lock token per transaction), plus budgets, goals,
+  advisor memory and bank-connection status as context. Because the
+  functions service account has no personal Google Drive storage quota,
+  `snapshot-latest.json` must be pre-created once by the folder owner;
+  the job PATCHes its content in place, carries the generation day in the
+  snapshot's `date` field, and does no retention pruning.
 - **Corrections** (AI → Free Lunch): the AI drops `corrections-YYYY-MM-DD.json`
   files (schema: `functions/src/bridge/schema.ts`). `importBridgeCorrections`
   polls every 30 minutes, validates each item against live data, and writes
@@ -68,34 +71,42 @@ Lunch and an external AI exchange files in a Google Drive folder.
 
 ## On-demand snapshots
 
-The daily 06:30 export is not the only way to get a snapshot. Drop a file
-named `request-snapshot.json` into the bridge folder (its content is
-ignored; `{}` is fine) and a fresh snapshot lands in the folder within
-about a minute. A dedicated lightweight poller
-(`pollBridgeSnapshotRequests`, every minute) spots the file, runs the same
-export as the daily schedule, and marks the request processed (Drive
-appProperties stamp + `bridgeState` record), so each request fires
+The daily 06:30 export is not the only way to get a snapshot. Create a new
+file named `request-snapshot.json` in the bridge folder (its content is
+ignored; `{}` is fine) and `snapshot-latest.json` is refreshed within about
+a minute. A dedicated lightweight poller (`pollBridgeSnapshotRequests`,
+every minute) spots unprocessed request files, runs the same export as the
+daily schedule under an in-flight lease lock, and marks each request
+processed (Drive `appProperties` stamp + per-file Firestore record under
+`bridgeState/main/processedFiles/{fileId}`), so each request fires
 **exactly once** and duplicate request files never cause a second
 snapshot. If the export fails, the request is left unprocessed and the
-next poll retries it. This is the path for an AI with Drive access: drop
-the file at any time instead of waiting for the next 06:30 run.
+next poll retries it. **Important:** overwriting an already-processed
+`request-snapshot.json` in place preserves its Drive file ID and
+`bridgeProcessed` stamp and will **not** re-trigger a snapshot — create a
+new `request-snapshot.json` file (or delete the old one and create a fresh
+file) whenever you want another on-demand export. This is the path for an
+AI with Drive access: drop a fresh request file at any time instead of
+waiting for the next 06:30 run.
 
 ## Switching it on
 
 1. Create a Drive folder (e.g. `Free Lunch Bridge/`) and share it with the
    Cloud Functions service account email (the project's default compute /
-   App Engine service account) as Editor. The functions authenticate via
-   Application Default Credentials — no key file is stored anywhere.
+   App Engine service account) as Editor. Pre-create an empty
+   `snapshot-latest.json` file in that folder (service accounts cannot
+   create new files in a personal Drive folder because they have no
+   storage quota of their own). The functions authenticate via Application
+   Default Credentials — no key file is stored anywhere.
 2. The folder's ID is baked into `functions/src/bridge/config.ts` as
    `DEFAULT_DRIVE_FOLDER_ID` (the deploy workflow cannot be edited by the
    GitHub App that ships this code, so no env wiring happens there).
-   `BRIDGE_DRIVE_FOLDER_ID` still overrides it when set, and
-   `BRIDGE_SNAPSHOT_RETENTION_DAYS` (default 30) is optional. To disable
+   `BRIDGE_DRIVE_FOLDER_ID` still overrides it when set. To disable
    the bridge, remove the service account's access to the folder.
-3. Deploy the functions. The next 06:30 run produces the first snapshot;
+3. Deploy the functions. The next 06:30 run updates `snapshot-latest.json`;
    the importer picks up any `corrections-*.json` file within 30 minutes.
-   To get a snapshot sooner, drop a `request-snapshot.json` file into the
-   folder (see "On-demand snapshots" above).
+   To get a snapshot sooner, drop a new `request-snapshot.json` file into
+   the folder (see "On-demand snapshots" above).
 
 `SINGLE_USER_ID` must also be set (it already is, for the MCP server and
 insight jobs): the bridge is single-user by the same boundary.
