@@ -40,6 +40,7 @@ export { getFxRate } from './handlers/getFxRate.js';
 export { refreshBenchmarks } from './handlers/refreshBenchmarks.js';
 export { mcp } from './mcp/handler.js';
 export { exportBridgeSnapshot } from './handlers/exportBridgeSnapshot.js';
+export { pollBridgeSnapshotRequests } from './handlers/pollBridgeSnapshotRequests.js';
 export { importBridgeCorrections } from './handlers/importBridgeCorrections.js';
 export {
   listBridgeReviewQueue,
