@@ -21,6 +21,18 @@ function toIso(value: unknown): string | null {
 }
 
 /**
+ * Serialize a doc's updateTime as the bridge optimistic-lock token.
+ * Must be the floored millisecond value: the importer and the apply path
+ * compare the token against `updateTime.toMillis()` (which floors), but
+ * `Timestamp.toDate()` rounds the nanoseconds, so serializing via toDate()
+ * can land 1ms above the real lock value and park an unchanged
+ * transaction as stale.
+ */
+export function lockTimestampIso(updateTime: Timestamp): string {
+  return new Date(updateTime.toMillis()).toISOString();
+}
+
+/**
  * Build the versioned snapshot document for one user. Server-side (Admin
  * SDK), single user — the same boundary as the MCP server and the insight
  * jobs. Unlike the frontend export (`src/lib/export.ts`), transactions carry
@@ -109,7 +121,8 @@ export async function buildSnapshot(
           : null,
         bankAccountId: data.bankAccountId ?? null,
         source: data.source ?? null,
-        updatedAt: d.updateTime!.toDate().toISOString(),
+        // Optimistic-lock token (see lockTimestampIso).
+        updatedAt: lockTimestampIso(d.updateTime!),
       };
     }),
     context: {
