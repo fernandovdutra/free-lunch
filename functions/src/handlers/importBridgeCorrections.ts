@@ -18,11 +18,13 @@ const SINGLE_USER_ID = process.env.SINGLE_USER_ID ?? '';
  *
  * For each unprocessed `corrections-*.json` file in the Drive folder:
  * validate it, write its items into the `bridgeCorrections` review queue
- * (NOTHING is applied here — approval happens per item, see
- * `handlers/bridgeCommands.ts`), then stamp the file as processed both in
- * Drive (appProperties) and in Firestore (`bridgeState`) so it is never
- * imported twice. A malformed file is also marked processed, with the error
- * recorded, so one bad file cannot wedge every later run.
+ * (approval happens per item, see `handlers/bridgeCommands.ts` — unless
+ * the file carries Fernando's chat-approval block, in which case valid
+ * items are applied on import through the same path), then stamp the file
+ * as processed both in Drive (appProperties) and in Firestore
+ * (`bridgeState`) so it is never imported twice. A malformed file is also
+ * marked processed, with the error recorded, so one bad file cannot wedge
+ * every later run.
  */
 export async function runImportBridgeCorrections(
   drive: BridgeDrive = createGoogleDrive()
@@ -72,23 +74,30 @@ export async function runImportBridgeCorrections(
     await recordBridgeFileProcessed(db, SINGLE_USER_ID, file.id, {
       fileName: file.name,
       fileError: summary.fileError,
+      approvalError: summary.approvalError,
       created: summary.created,
       pending: summary.pending,
       rejected: summary.rejected,
       stale: summary.stale,
+      autoApplied: summary.autoApplied,
+      applyFailed: summary.applyFailed,
     });
     await drive.markProcessed(file.id);
     console.log(
       `Bridge importer: ${file.name} -> created ${summary.created} ` +
-        `(pending ${summary.pending}, rejected ${summary.rejected}, stale ${summary.stale}` +
-        `${summary.fileError ? `, file error: ${summary.fileError}` : ''})`
+        `(pending ${summary.pending}, rejected ${summary.rejected}, stale ${summary.stale}, ` +
+        `auto-applied ${summary.autoApplied}, apply-failed ${summary.applyFailed}` +
+        `${summary.fileError ? `, file error: ${summary.fileError}` : ''}` +
+        `${summary.approvalError ? `, approval error: ${summary.approvalError}` : ''})`
     );
   }
 }
 
 /**
  * Scheduled corrections import — every 30 minutes, Europe/Amsterdam.
- * Import only queues items for review; it never applies a change.
+ * Import queues items for review; it applies a change only for files
+ * carrying a valid chat-approval block, and then only through the same
+ * apply path (and stale lock) as an in-app approval.
  */
 export const importBridgeCorrections = onSchedule(
   {

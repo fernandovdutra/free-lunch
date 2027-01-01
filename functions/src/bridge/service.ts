@@ -18,7 +18,11 @@ import {
  * Collections (all under `users/{ownerId}/`):
  * - `bridgeCorrections/{correctionId}` — one doc per proposed correction,
  *   status `pending | applied | rejected | stale | failed | undone`.
- *   NOTHING is applied at import time; a human approves each item.
+ *   NOTHING is applied at import time unless the file carries Fernando's
+ *   chat-approval block (see `schema.ts`): then each valid item is applied
+ *   on import through the same path as an in-app approval, with the
+ *   approval provenance recorded on the item. Validation and the stale
+ *   lock apply exactly as for queued items.
  * - `bridgeOperations/{correctionId}` — audit record for an applied item
  *   (before/after values), in the style of `categorizationOperations`.
  * - `bridgeState/main` — importer bookkeeping (processed Drive file IDs,
@@ -49,11 +53,17 @@ function cents(amount: number): number {
 
 export interface ImportSummary {
   fileError: string | null;
+  /** Why a present approval block was rejected (file imported unapproved). */
+  approvalError: string | null;
   created: number;
   skippedExisting: number;
   pending: number;
   rejected: number;
   stale: number;
+  /** Items applied on import because the file carried a valid approval. */
+  autoApplied: number;
+  /** Approved items whose apply failed (parked as `failed`, see the item). */
+  applyFailed: number;
 }
 
 interface CategoryShape {
@@ -78,11 +88,14 @@ export async function importCorrectionsContent(
 ): Promise<ImportSummary> {
   const summary: ImportSummary = {
     fileError: null,
+    approvalError: null,
     created: 0,
     skippedExisting: 0,
     pending: 0,
     rejected: 0,
     stale: 0,
+    autoApplied: 0,
+    applyFailed: 0,
   };
 
   const parsed = parseCorrectionsFile(raw);
@@ -91,6 +104,18 @@ export async function importCorrectionsContent(
     return summary;
   }
   const file = parsed.file;
+  // A valid approval block means Fernando already approved these items in
+  // chat: valid items are applied on import through the same path as an
+  // in-app approval instead of waiting in the queue. A malformed block is
+  // ignored (file imported as unapproved) but reported, never silent.
+  const approval = parsed.approval;
+  summary.approvalError = parsed.approvalError;
+  if (parsed.approvalError) {
+    console.warn(
+      `Bridge importer: ${source.fileName} carries a malformed approval block ` +
+        `(${parsed.approvalError}); importing as unapproved`
+    );
+  }
 
   const owner = ownerRoot(db, ownerId);
   const categoriesSnap = await owner.collection('categories').get();
@@ -266,11 +291,47 @@ export async function importCorrectionsContent(
       proposed,
       before,
       transaction: transactionSummary,
+      // Chat-approval provenance (null for unapproved files). Recorded on
+      // every item of an approved file, including ones validation parks:
+      // the approval was real, the parking is the safety lock doing its job.
+      approval: approval
+        ? {
+            approvedBy: approval.approvedBy,
+            approvedVia: approval.approvedVia,
+            approvedAt: approval.approvedAt,
+          }
+        : null,
       createdAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
     });
 
     summary.created++;
+
+    if (status === 'pending' && approval) {
+      // Chat-approved: apply now, through the exact path an in-app approval
+      // uses (shared write logic, bridgeOperations audit record, undo
+      // window). The stale lock is re-checked inside and still wins: a
+      // transaction that changed since the snapshot is parked, never
+      // forced. Any other apply failure leaves the item `failed` with the
+      // error as its statusReason (approveBridgeCorrection does that
+      // before throwing); it must not wedge the rest of the file.
+      try {
+        const result = await approveBridgeCorrection(db, ownerId, correction.correctionId);
+        if (result.status === 'applied') {
+          summary.autoApplied++;
+          continue;
+        }
+        status = 'stale';
+      } catch (err) {
+        summary.applyFailed++;
+        console.error(
+          `Bridge importer: auto-apply of ${correction.correctionId} from ${source.fileName} failed:`,
+          err instanceof Error ? err.message : err
+        );
+        continue;
+      }
+    }
+
     if (status === 'pending') summary.pending++;
     else if (status === 'rejected') summary.rejected++;
     else if (status === 'stale') summary.stale++;
