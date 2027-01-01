@@ -1,18 +1,21 @@
 import { Timestamp, type Firestore } from 'firebase-admin/firestore';
-import { startOfDay, subDays } from 'date-fns';
-import { calculateCategorySpending, type CategoryDoc, type TransactionDoc } from '../shared/aggregations.js';
+import {
+  calculateSpendingByCategory,
+  type CategoryDoc,
+  type TransactionDoc,
+} from '../shared/aggregations.js';
+import {
+  amsterdamDayKey,
+  amsterdamMonthKey,
+  amsterdamMonthRangeUtc,
+  amsterdamStartOfDay,
+  shiftDayKey,
+} from '../shared/amsterdamTime.js';
 import { loadAdvisorMemory } from '../shared/memoryManager.js';
 import { SNAPSHOT_SCHEMA_VERSION, type BridgeSnapshot } from './schema.js';
 
 /** Rolling window of transactions included in each snapshot (plan §3.2/§4.6). */
 export const SNAPSHOT_WINDOW_DAYS = 90;
-
-const amsterdamDay = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'Europe/Amsterdam',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-});
 
 function toIso(value: unknown): string | null {
   if (value instanceof Timestamp) return value.toDate().toISOString();
@@ -45,8 +48,9 @@ export async function buildSnapshot(
   now: Date = new Date()
 ): Promise<BridgeSnapshot> {
   const user = db.collection('users').doc(userId);
-  const windowStart = subDays(startOfDay(now), SNAPSHOT_WINDOW_DAYS);
-  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+  const todayKey = amsterdamDayKey(now);
+  const windowStart = amsterdamStartOfDay(shiftDayKey(todayKey, -SNAPSHOT_WINDOW_DAYS));
+  const { start: monthStart, end: monthEnd } = amsterdamMonthRangeUtc(amsterdamMonthKey(now));
 
   const [categoriesSnap, txnSnap, budgetsSnap, goalsSnap, connectionsSnap, advisorMemory] =
     await Promise.all([
@@ -67,16 +71,17 @@ export async function buildSnapshot(
 
   const monthRows = txnSnap.docs
     .map((d) => ({ id: d.id, doc: d.data() as TransactionDoc }))
-    .filter(({ doc }) => doc.date?.toDate && doc.date.toDate() >= monthStart);
-  const spentByCategory = new Map(
-    calculateCategorySpending(monthRows, categories).map((row) => [row.categoryId, row.amount])
-  );
+    .filter(({ doc }) => {
+      const date = doc.date?.toDate?.();
+      return date != null && date >= monthStart && date <= monthEnd;
+    });
+  const spentByCategory = calculateSpendingByCategory(monthRows, categories);
 
   return {
     schemaVersion: SNAPSHOT_SCHEMA_VERSION,
     kind: 'free-lunch-snapshot',
     generatedAt: now.toISOString(),
-    date: amsterdamDay.format(now),
+    date: todayKey,
     windowDays: SNAPSHOT_WINDOW_DAYS,
     categories: categoriesSnap.docs.map((d) => ({
       id: d.id,
@@ -88,7 +93,7 @@ export async function buildSnapshot(
       const date = data.date instanceof Timestamp ? data.date.toDate() : null;
       return {
         id: d.id,
-        date: date ? amsterdamDay.format(date) : '',
+        date: date ? amsterdamDayKey(date) : '',
         amount: data.amount ?? 0,
         currency: data.currency ?? 'EUR',
         counterparty: data.counterparty ?? null,

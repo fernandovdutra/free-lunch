@@ -28,17 +28,21 @@ function invalid(err: unknown): never {
   throw new HttpsError('failed-precondition', err instanceof Error ? err.message : 'Bridge failed');
 }
 
-async function owner(request: { auth?: { uid: string } }, roles: Array<'owner' | 'editor' | 'viewer'>) {
+async function resolveActor(
+  request: { auth?: { uid: string } },
+  roles: Array<'owner' | 'editor' | 'viewer'>
+) {
   if (!request.auth) throw new HttpsError('unauthenticated', 'Sign in');
-  const ownerId = await resolveDataOwner(request.auth.uid);
-  await requireRole(request.auth.uid, ownerId, roles);
-  return ownerId;
+  const actorId = request.auth.uid;
+  const ownerId = await resolveDataOwner(actorId);
+  await requireRole(actorId, ownerId, roles);
+  return { ownerId, actorId };
 }
 
 export const listBridgeReviewQueue = onCall(
   { region: 'europe-west1', cors: true },
   async (request) => {
-    const ownerId = await owner(request, ['owner', 'editor', 'viewer']);
+    const { ownerId } = await resolveActor(request, ['owner', 'editor', 'viewer']);
     const parsed = z
       .object({
         status: z.enum(['pending', 'applied', 'rejected', 'stale', 'failed', 'undone']).optional(),
@@ -63,11 +67,11 @@ export const listBridgeReviewQueue = onCall(
 export const approveBridgeCorrection = onCall(
   { region: 'europe-west1', cors: true },
   async (request) => {
-    const ownerId = await owner(request, ['owner', 'editor']);
+    const { ownerId, actorId } = await resolveActor(request, ['owner', 'editor']);
     const parsed = correctionId.safeParse(request.data);
     if (!parsed.success) throw new HttpsError('invalid-argument', parsed.error.message);
     try {
-      return await approveItem(getFirestore(), ownerId, parsed.data.correctionId);
+      return await approveItem(getFirestore(), ownerId, parsed.data.correctionId, actorId);
     } catch (err) {
       invalid(err);
     }
@@ -77,11 +81,11 @@ export const approveBridgeCorrection = onCall(
 export const rejectBridgeCorrection = onCall(
   { region: 'europe-west1', cors: true },
   async (request) => {
-    const ownerId = await owner(request, ['owner', 'editor']);
+    const { ownerId, actorId } = await resolveActor(request, ['owner', 'editor']);
     const parsed = correctionId.safeParse(request.data);
     if (!parsed.success) throw new HttpsError('invalid-argument', parsed.error.message);
     try {
-      return await rejectItem(getFirestore(), ownerId, parsed.data.correctionId);
+      return await rejectItem(getFirestore(), ownerId, parsed.data.correctionId, actorId);
     } catch (err) {
       invalid(err);
     }
@@ -91,11 +95,11 @@ export const rejectBridgeCorrection = onCall(
 export const undoBridgeCorrection = onCall(
   { region: 'europe-west1', cors: true },
   async (request) => {
-    const ownerId = await owner(request, ['owner', 'editor']);
+    const { ownerId, actorId } = await resolveActor(request, ['owner', 'editor']);
     const parsed = correctionId.safeParse(request.data);
     if (!parsed.success) throw new HttpsError('invalid-argument', parsed.error.message);
     try {
-      return await undoItem(getFirestore(), ownerId, parsed.data.correctionId);
+      return await undoItem(getFirestore(), ownerId, parsed.data.correctionId, actorId);
     } catch (err) {
       invalid(err);
     }

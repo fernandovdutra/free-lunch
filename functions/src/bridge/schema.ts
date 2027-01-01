@@ -43,7 +43,7 @@ export interface BridgeSnapshot {
   schemaVersion: typeof SNAPSHOT_SCHEMA_VERSION;
   kind: 'free-lunch-snapshot';
   generatedAt: string;
-  /** yyyy-MM-dd (Europe/Amsterdam) — also the file name date. */
+  /** yyyy-MM-dd (Europe/Amsterdam) — the day the snapshot was generated. */
   date: string;
   windowDays: number;
   categories: Array<{ id: string; name: string; parentId: string | null }>;
@@ -169,9 +169,9 @@ export type BridgeReimbursement = z.infer<typeof reimbursementSchema>;
  */
 const approvalSchema = z.object({
   /** Who approved the file (e.g. "Fernando"). */
-  approvedBy: z.string().min(1).max(200),
+  approvedBy: z.string().trim().min(1).max(200),
   /** Where the approval happened (e.g. "chat"). */
-  approvedVia: z.string().min(1).max(200),
+  approvedVia: z.string().trim().min(1).max(200),
   /** When the approval happened (ISO timestamp). */
   approvedAt: z.string().datetime(),
 });

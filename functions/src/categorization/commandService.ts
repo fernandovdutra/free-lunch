@@ -9,6 +9,8 @@ export interface CorrectionRequest {
   future: boolean;
   from?: Date;
   to?: Date;
+  /** Optional optimistic lock: rejects preview if live updateTime differs. */
+  expectedUpdateMillis?: number;
 }
 
 type Candidate = { id: string; version: number; updateMillis: number; categoryId: string | null;
@@ -25,7 +27,7 @@ function protectedDecision(data: FirebaseFirestore.DocumentData): boolean {
     data.isTransfer === true || data.isExcluded === true || data.excludeFromTotals === true ||
     (typeof data.categoryId === 'string' && data.categoryId.startsWith('transfer'));
 }
-function validCurrent(data: FirebaseFirestore.DocumentData): boolean {
+export function validCurrent(data: FirebaseFirestore.DocumentData): boolean {
   return !data.isSplit && !(data.splits?.length > 0) && !data.isTransfer &&
     !(typeof data.categoryId === 'string' && data.categoryId.startsWith('transfer'));
 }
@@ -60,6 +62,12 @@ export async function previewCorrection(db: Firestore, ownerId: string, actorId:
   const owner = root(db, ownerId);
   const current = await owner.collection('transactions').doc(input.transactionId).get();
   if (!current.exists || !validCurrent(current.data()!)) throw new Error('Transaction missing or split/structural');
+  if (
+    input.expectedUpdateMillis !== undefined &&
+    current.updateTime!.toMillis() !== input.expectedUpdateMillis
+  ) {
+    throw new Error('Preview is stale; review the changed transaction or rule');
+  }
   const merchant = normalized(current.data()!.counterparty);
   if ((input.past || input.future) && !merchant) throw new Error('Merchant counterparty required');
 
@@ -97,7 +105,7 @@ export async function previewCorrection(db: Firestore, ownerId: string, actorId:
     actorId, transactionId: input.transactionId, categoryId: input.categoryId, past: input.past,
     future: input.future, merchant, rawCounterparty: current.data()!.counterparty ?? null,
     currentVersion: current.data()!.categorization?.decisionVersion ?? 0,
-    currentUpdateMillis: current.updateTime!.toMillis(),
+    currentUpdateMillis: input.expectedUpdateMillis ?? current.updateTime!.toMillis(),
     ruleId: input.future ? ruleRef.id : null, ruleVersion: rule?.data()?.version ?? 0,
     counts, chunkCount: Math.ceil(candidates.length / CHUNK_SIZE), state: 'preparing',
     createdAt: FieldValue.serverTimestamp(), expiresAt: Timestamp.fromMillis(Date.now() + EXPIRY_MS),

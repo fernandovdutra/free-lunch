@@ -40,9 +40,9 @@ export async function runImportBridgeCorrections(
   }
 
   const db = getFirestore();
-  const files = (await drive.listFiles(config.driveFolderId, 'corrections-')).filter(
-    (f) => !f.processed
-  );
+  const files = (
+    await drive.listFiles(config.driveFolderId, 'corrections-', { unprocessedOnly: true })
+  ).filter((f) => !f.processed);
 
   for (const file of files) {
     if (await isBridgeFileProcessed(db, SINGLE_USER_ID, file.id)) {
@@ -55,7 +55,14 @@ export async function runImportBridgeCorrections(
     try {
       raw = await drive.downloadJson(file.id);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unknown error';
+      if (!(err instanceof SyntaxError)) {
+        console.error(
+          `Bridge importer: transient download failure for ${file.name}; leaving unprocessed for retry:`,
+          err
+        );
+        continue;
+      }
+      const message = err.message;
       console.error(`Bridge importer: ${file.name} is not valid JSON:`, message);
       await recordBridgeFileProcessed(db, SINGLE_USER_ID, file.id, {
         fileName: file.name,

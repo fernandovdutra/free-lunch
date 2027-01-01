@@ -20,8 +20,9 @@ vi.mock('firebase-admin/firestore', () => ({
     increment: vi.fn((n: number) => `__INC_${n}__`),
   },
   Timestamp: {
-    fromDate: vi.fn((d: Date) => ({ toDate: () => d })),
-    now: vi.fn(() => ({ toDate: () => new Date() })),
+    fromDate: vi.fn((d: Date) => ({ toDate: () => d, toMillis: () => d.getTime() })),
+    fromMillis: vi.fn((ms: number) => ({ toDate: () => new Date(ms), toMillis: () => ms })),
+    now: vi.fn(() => ({ toDate: () => new Date(), toMillis: () => Date.now() })),
   },
 }));
 
@@ -32,49 +33,53 @@ vi.mock('../../bridge/snapshot.js', () => ({
   buildSnapshot: (...args: unknown[]) => harness.buildSnapshot(...args),
 }));
 
-// Stand-in for the categorization command service, mimicking the contract
-// transactionWrites relies on (same stub as bridge/__tests__/service.test.ts).
-vi.mock('../../categorization/commandService.js', () => ({
-  previewCorrection: async (
-    db: Firestore,
-    userId: string,
-    _actor: string,
-    input: { transactionId: string; categoryId: string | null }
-  ) => {
-    const snap = await db
-      .collection('users')
-      .doc(userId)
-      .collection('transactions')
-      .doc(input.transactionId)
-      .get();
-    if (!snap.exists || snap.data()?.isSplit) {
-      throw new Error('Transaction missing or split/structural');
-    }
-    return { proposalId: `prop:${input.transactionId}:${input.categoryId ?? 'null'}` };
-  },
-  applyCorrection: async (
-    db: Firestore,
-    userId: string,
-    _actor: string,
-    proposalId: string,
-    operationId: string
-  ) => {
-    const [, transactionId, rawCategory] = proposalId.split(':');
-    const categoryId = rawCategory === 'null' ? null : rawCategory;
-    await db
-      .collection('users')
-      .doc(userId)
-      .collection('transactions')
-      .doc(transactionId)
-      .update({
-        categoryId,
-        categorySource: 'manual',
-        categoryConfidence: categoryId ? 1 : 0,
-        categorization: { schemaVersion: 2, operationId, origin: 'user_override' },
-      });
-    return { status: 'complete' };
-  },
-}));
+// Stand-in for the categorization command service, forwarding the real
+// `validCurrent` export and overriding only previewCorrection/applyCorrection.
+vi.mock('../../categorization/commandService.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../categorization/commandService.js')>();
+  return {
+    ...actual,
+    previewCorrection: async (
+      db: Firestore,
+      userId: string,
+      _actor: string,
+      input: { transactionId: string; categoryId: string | null }
+    ) => {
+      const snap = await db
+        .collection('users')
+        .doc(userId)
+        .collection('transactions')
+        .doc(input.transactionId)
+        .get();
+      if (!snap.exists || !actual.validCurrent(snap.data()!)) {
+        throw new Error('Transaction missing or split/structural');
+      }
+      return { proposalId: `prop:${input.transactionId}:${input.categoryId ?? 'null'}` };
+    },
+    applyCorrection: async (
+      db: Firestore,
+      userId: string,
+      _actor: string,
+      proposalId: string,
+      operationId: string
+    ) => {
+      const [, transactionId, rawCategory] = proposalId.split(':');
+      const categoryId = rawCategory === 'null' ? null : rawCategory;
+      await db
+        .collection('users')
+        .doc(userId)
+        .collection('transactions')
+        .doc(transactionId)
+        .update({
+          categoryId,
+          categorySource: 'manual',
+          categoryConfidence: categoryId ? 1 : 0,
+          categorization: { schemaVersion: 2, operationId, origin: 'user_override' },
+        });
+      return { status: 'complete' };
+    },
+  };
+});
 
 import {
   runPollBridgeSnapshotRequests,
@@ -167,6 +172,10 @@ function createFakeDb(seed: Record<string, Record<string, unknown>> = {}) {
       set: async (data: Record<string, unknown>, opts?: { merge?: boolean }) =>
         applyWrite(path, data, opts?.merge === true, opts?.merge === true),
       update: async (data: Record<string, unknown>) => applyWrite(path, data, true),
+      delete: async () => {
+        store.delete(path);
+        updateMillis.set(path, nextMillis());
+      },
     };
   }
 
@@ -235,6 +244,30 @@ function createFakeDb(seed: Record<string, Record<string, unknown>> = {}) {
   const db = {
     collection: (name: string) => makeCollection(name),
     batch: () => makeBatch(),
+    runTransaction: async <T>(
+      callback: (tx: {
+        get: (ref: FakeDoc) => Promise<unknown>;
+        update: (ref: FakeDoc, data: Record<string, unknown>) => void;
+        set: (ref: FakeDoc, data: Record<string, unknown>) => void;
+        delete: (ref: FakeDoc) => void;
+      }) => Promise<T>
+    ) => {
+      const writes: Array<() => Promise<void>> = [];
+      const result = await callback({
+        get: (ref) => (ref.get as () => Promise<unknown>)(),
+        update: (ref, data) => {
+          writes.push(() => (ref.update as (d: unknown) => Promise<void>)(data));
+        },
+        set: (ref, data) => {
+          writes.push(() => (ref.set as (d: unknown) => Promise<void>)(data));
+        },
+        delete: (ref) => {
+          writes.push(() => (ref.delete as () => Promise<void>)());
+        },
+      });
+      for (const write of writes) await write();
+      return result;
+    },
   };
 
   return {
@@ -260,7 +293,8 @@ interface FakeDriveEntry {
 class FakeDrive implements BridgeDrive {
   entries = new Map<string, FakeDriveEntry>();
   uploads: Array<{ name: string; data: unknown }> = [];
-  listCalls: string[] = [];
+  listCalls: Array<{ prefix: string; unprocessedOnly?: boolean }> = [];
+  downloadErrors = new Map<string, Error>();
   private seq = 0;
 
   addFile(name: string, content?: unknown, processed = false): FakeDriveEntry {
@@ -295,15 +329,29 @@ class FakeDrive implements BridgeDrive {
     return this.toFile(this.addFile(name, data));
   }
 
-  async listFiles(_folderId: string, namePrefix: string): Promise<BridgeDriveFile[]> {
-    this.listCalls.push(namePrefix);
+  async listFiles(
+    _folderId: string,
+    namePrefix: string,
+    options?: { unprocessedOnly?: boolean }
+  ): Promise<BridgeDriveFile[]> {
+    this.listCalls.push({ prefix: namePrefix, unprocessedOnly: options?.unprocessedOnly });
     return [...this.entries.values()]
-      .filter((e) => e.name.startsWith(namePrefix) && e.name.endsWith('.json'))
+      .filter(
+        (e) =>
+          e.name.startsWith(namePrefix) &&
+          e.name.endsWith('.json') &&
+          (!options?.unprocessedOnly || !e.processed)
+      )
       .sort((a, b) => (a.createdTime < b.createdTime ? -1 : 1))
       .map((e) => this.toFile(e));
   }
 
   async downloadJson(fileId: string): Promise<unknown> {
+    const injected = this.downloadErrors.get(fileId);
+    if (injected) {
+      this.downloadErrors.delete(fileId);
+      throw injected;
+    }
     const entry = this.entries.get(fileId);
     if (!entry) throw new Error(`No such file: ${fileId}`);
     return entry.content;
@@ -424,13 +472,124 @@ describe('Drive request-snapshot trigger (1-minute poller)', () => {
     const { drive } = setup();
 
     await runPollBridgeSnapshotRequests(drive);
-    expect(drive.listCalls).toEqual(['request-snapshot']);
+    expect(drive.listCalls).toEqual([{ prefix: 'request-snapshot', unprocessedOnly: true }]);
     expect(drive.uploads).toHaveLength(0);
     expect(harness.buildSnapshot).not.toHaveBeenCalled();
+  });
+
+  it('skips overlapping poll when an unexpired snapshotLock lease is held, and releases lock on completion', async () => {
+    const { fake, drive } = setup({
+      [`users/${UID}/bridgeState/snapshotLock`]: {
+        runId: 'other-run',
+        expiresAt: { toMillis: () => Date.now() + 60_000 },
+      },
+    });
+    const request = drive.addFile(SNAPSHOT_REQUEST_FILE_NAME, {});
+
+    await runPollBridgeSnapshotRequests(drive);
+    expect(drive.snapshotUploads()).toHaveLength(0);
+    expect(drive.entries.get(request.id)?.processed).toBe(false);
+
+    // Expire the stale lease: next poll takes over, runs snapshot, and clears lock.
+    fake.store.set(`users/${UID}/bridgeState/snapshotLock`, {
+      runId: 'other-run',
+      expiresAt: { toMillis: () => Date.now() - 1000 },
+    });
+    await runPollBridgeSnapshotRequests(drive);
+    expect(drive.snapshotUploads()).toHaveLength(1);
+    expect(drive.entries.get(request.id)?.processed).toBe(true);
+    expect(fake.store.has(`users/${UID}/bridgeState/snapshotLock`)).toBe(false);
+  });
+
+  it('re-checks isBridgeFileProcessed after acquiring snapshotLock so a request finished by a prior run is not exported twice', async () => {
+    const { fake, drive } = setup();
+    const request = drive.addFile(SNAPSHOT_REQUEST_FILE_NAME, {});
+
+    // Simulate a prior run recording the file as processed right before this
+    // poll acquires snapshotLock (after this poll's pre-lock check saw it unprocessed).
+    const origRunTx = fake.db.runTransaction.bind(fake.db);
+    let injected = false;
+    fake.db.runTransaction = (async (cb: Parameters<Firestore['runTransaction']>[0]) => {
+      if (!injected) {
+        injected = true;
+        fake.store.set(`users/${UID}/bridgeState/main/processedFiles/${request.id}`, {
+          fileId: request.id,
+          fileName: request.name,
+        });
+      }
+      return origRunTx(cb);
+    }) as Firestore['runTransaction'];
+
+    await runPollBridgeSnapshotRequests(drive);
+    expect(drive.snapshotUploads()).toHaveLength(0);
+    expect(harness.buildSnapshot).not.toHaveBeenCalled();
+    expect(drive.entries.get(request.id)?.processed).toBe(true);
+    expect(fake.store.has(`users/${UID}/bridgeState/snapshotLock`)).toBe(false);
   });
 });
 
 describe('corrections importer (unchanged by the trigger)', () => {
+  it('leaves a file unprocessed on transient Drive error and retries on next run, while marking SyntaxError processed', async () => {
+    const { fake, drive } = setup({
+      [TXN]: {
+        description: 'Albert Heijn',
+        counterparty: 'Albert Heijn',
+        amount: -55.5,
+        currency: 'EUR',
+        categoryId: null,
+        categorySource: 'auto',
+        categoryConfidence: 0.4,
+        isSplit: false,
+        splits: null,
+        tags: ['weekly'],
+        note: null,
+        date: { toDate: () => new Date('2026-12-30T10:00:00.000Z') },
+      },
+      [CAT_GROCERIES]: { name: 'Groceries', parentId: null },
+    });
+    const transientFile = drive.addFile('corrections-transient.json', {
+      schemaVersion: 1,
+      kind: 'free-lunch-corrections',
+      corrections: [
+        {
+          correctionId: 'c-retry',
+          transactionId: 't1',
+          expectedUpdatedAt: fake.isoOf(TXN),
+          setCategoryId: 'groceries',
+          reason: 'retry works',
+          confidence: 0.9,
+        },
+      ],
+    });
+    const badJsonFile = drive.addFile('corrections-bad.json', null);
+
+    drive.downloadErrors.set(
+      transientFile.id,
+      new Error('Google Drive API request failed (503 Service Unavailable)')
+    );
+    drive.downloadErrors.set(badJsonFile.id, new SyntaxError('Unexpected token } in JSON'));
+
+    await runImportBridgeCorrections(drive);
+
+    // Transient failure: NOT marked processed in Drive or Firestore.
+    expect(drive.entries.get(transientFile.id)?.processed).toBe(false);
+    expect(await isBridgeFileProcessed(fake.db, UID, transientFile.id)).toBe(false);
+
+    // SyntaxError: recorded as invalid_json and marked processed.
+    expect(drive.entries.get(badJsonFile.id)?.processed).toBe(true);
+    expect(await isBridgeFileProcessed(fake.db, UID, badJsonFile.id)).toBe(true);
+    expect(
+      fake.store.get(`users/${UID}/bridgeState/main/processedFiles/${badJsonFile.id}`)?.fileError
+    ).toContain('invalid_json:');
+
+    // Second run retries the transient file and imports it cleanly.
+    await runImportBridgeCorrections(drive);
+    expect(drive.entries.get(transientFile.id)?.processed).toBe(true);
+    expect(await isBridgeFileProcessed(fake.db, UID, transientFile.id)).toBe(true);
+    const pending = await listBridgeReviewQueue(fake.db, UID, 'pending');
+    expect(pending).toHaveLength(1);
+    expect(pending[0]).toMatchObject({ correctionId: 'c-retry' });
+  });
   it('imports corrections as before and does NOT run a snapshot for a request file', async () => {
     const { fake, drive } = setup({
       [TXN]: {

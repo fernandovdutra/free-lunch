@@ -5,9 +5,8 @@ import { GoogleAuth } from 'google-auth-library';
  * and importer logic can be unit-tested with a fake.
  *
  * Implemented with plain fetch against the Google Drive REST API v3 instead
- * of the googleapis client, so the functions package needs no extra
- * dependency: access tokens come from google-auth-library (already in the
- * lockfile via firebase-admin).
+ * of the googleapis client, using google-auth-library (direct dependency) for
+ * access tokens.
  *
  * Auth: Application Default Credentials with the Drive scope. In production
  * that is the Cloud Functions service account; the bridge folder must be
@@ -21,11 +20,20 @@ export interface BridgeDriveFile {
   processed: boolean;
 }
 
+export interface BridgeListFilesOptions {
+  /** When true, exclude files already stamped with `bridgeProcessed=true` in Drive. */
+  unprocessedOnly?: boolean;
+}
+
 export interface BridgeDrive {
-  /** Upload (or replace, by name) a JSON file in the bridge folder. */
+  /** Update an existing JSON file in place in the bridge folder (by name). */
   uploadJson(folderId: string, name: string, data: unknown): Promise<BridgeDriveFile>;
   /** List files in the folder whose name starts with `namePrefix`, oldest first. */
-  listFiles(folderId: string, namePrefix: string): Promise<BridgeDriveFile[]>;
+  listFiles(
+    folderId: string,
+    namePrefix: string,
+    options?: BridgeListFilesOptions
+  ): Promise<BridgeDriveFile[]>;
   /** Download and JSON-parse a file's content. Throws on invalid JSON. */
   downloadJson(fileId: string): Promise<unknown>;
   /** Stamp a file as processed so the importer never reads it twice. */
@@ -110,50 +118,26 @@ export function createGoogleDrive(): BridgeDrive {
         `'${folderId}' in parents and name = '${escapeQueryValue(name)}' and trashed = false`,
         'files(id)'
       );
-      const body = JSON.stringify(data, null, 2);
-      const token = await accessToken();
       const existingId = existing.files?.[0]?.id;
-
-      let res: Response;
-      if (existingId) {
-        res = await fetch(
-          `${DRIVE_UPLOAD_BASE}/files/${existingId}?uploadType=media&fields=id,name,createdTime`,
-          {
-            method: 'PATCH',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': 'application/json',
-            },
-            body,
-          }
-        );
-      } else {
-        const boundary = 'free_lunch_bridge_boundary';
-        const metadata = JSON.stringify({
-          name,
-          parents: [folderId],
-          mimeType: 'application/json',
-        });
-        const multipartBody =
-          `--${boundary}\r\n` +
-          'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
-          `${metadata}\r\n` +
-          `--${boundary}\r\n` +
-          'Content-Type: application/json\r\n\r\n' +
-          `${body}\r\n` +
-          `--${boundary}--`;
-        res = await fetch(
-          `${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id,name,createdTime`,
-          {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': `multipart/related; boundary=${boundary}`,
-            },
-            body: multipartBody,
-          }
+      if (!existingId) {
+        throw new Error(
+          `Bridge Drive file "${name}" not found in folder ${folderId}: pre-create an empty "${name}" file in the bridge folder (service accounts have no personal Drive storage quota)`
         );
       }
+
+      const body = JSON.stringify(data, null, 2);
+      const token = await accessToken();
+      const res = await fetch(
+        `${DRIVE_UPLOAD_BASE}/files/${existingId}?uploadType=media&fields=id,name,createdTime`,
+        {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body,
+        }
+      );
       if (!res.ok) {
         const detail = await res.text().catch(() => '');
         throw new Error(`Google Drive upload failed (${res.status} ${res.statusText}): ${detail}`);
@@ -161,12 +145,15 @@ export function createGoogleDrive(): BridgeDrive {
       return toBridgeFile((await res.json()) as DriveApiFile);
     },
 
-    async listFiles(folderId, namePrefix) {
+    async listFiles(folderId, namePrefix, options) {
       const files: BridgeDriveFile[] = [];
       let pageToken: string | undefined;
+      const unprocessedClause = options?.unprocessedOnly
+        ? ` and not appProperties has { key='${PROCESSED_KEY}' and value='true' }`
+        : '';
       do {
         const page = await listFilesPage(
-          `'${folderId}' in parents and name contains '${escapeQueryValue(namePrefix)}' and trashed = false`,
+          `'${folderId}' in parents and name contains '${escapeQueryValue(namePrefix)}' and trashed = false${unprocessedClause}`,
           'nextPageToken, files(id,name,createdTime,appProperties)',
           pageToken,
           'createdTime'
