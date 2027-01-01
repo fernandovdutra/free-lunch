@@ -16,6 +16,8 @@ describe('ErrorBoundary', () => {
     // React logs caught render errors (and our componentDidCatch does too);
     // keep test output clean.
     vi.spyOn(console, 'error').mockImplementation(() => {});
+    // Isolate the hard-reload loop guard between tests.
+    sessionStorage.clear();
   });
 
   afterEach(() => {
@@ -107,10 +109,67 @@ describe('ErrorBoundary', () => {
     expect(screen.getByRole('button', { name: /reload app/i })).toBeTruthy();
   });
 
+  it('auto-reloads when a lazy chunk fails with a stale-deploy MIME error', async () => {
+    const reload = vi.fn();
+    const originalLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { reload } as unknown as Location,
+    });
+
+    try {
+      const BrokenChunk = lazy(() =>
+        Promise.reject(
+          new Error(
+            "'text/html' is not a valid JavaScript MIME type for module script 'https://example.invalid/assets/IcsOverview-oldhash.js'."
+          )
+        )
+      );
+
+      render(
+        <ErrorBoundary>
+          <Suspense fallback={<div>loading…</div>}>
+            <BrokenChunk />
+          </Suspense>
+        </ErrorBoundary>
+      );
+
+      expect(await screen.findByRole('alert')).toBeTruthy();
+      expect(reload).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
+
+  it('does not auto-reload for ordinary render errors', () => {
+    const reload = vi.fn();
+    const originalLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { reload } as unknown as Location,
+    });
+
+    try {
+      render(
+        <ErrorBoundary>
+          <Boom shouldThrow />
+        </ErrorBoundary>
+      );
+      expect(screen.getByRole('alert')).toBeTruthy();
+      expect(reload).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
+
   it('renders a lazy page through Suspense once its chunk resolves', async () => {
-    const LazyPage = lazy(() =>
-      Promise.resolve({ default: () => <div>lazy page content</div> })
-    );
+    const LazyPage = lazy(() => Promise.resolve({ default: () => <div>lazy page content</div> }));
 
     render(
       <ErrorBoundary>
