@@ -19,13 +19,12 @@ export interface BridgeSnapshotSummary {
 
 /**
  * Core of the snapshot job, extracted from the scheduled wrapper so it can
- * be invoked directly in tests and by the on-demand triggers (the Drive
- * `request-snapshot.json` poll in the importer, and the
- * `runBridgeSnapshotNow` callable). No-ops (returns null) unless the bridge
- * is configured (`BRIDGE_DRIVE_FOLDER_ID` set and the folder shared with
+ * be invoked directly in tests and by the on-demand trigger (the Drive
+ * `request-snapshot.json` poller, `pollBridgeSnapshotRequests`). No-ops
+ * (returns null) unless the bridge is configured
+ * (`BRIDGE_DRIVE_FOLDER_ID` set and the folder shared with
  * the functions service account) — see `bridge/config.ts`. `ownerId`
- * defaults to the single configured user; the callable passes the resolved
- * data owner instead.
+ * defaults to the single configured user.
  */
 export async function runExportBridgeSnapshot(
   drive: BridgeDrive = createGoogleDrive(),
