@@ -63,6 +63,14 @@
         { "fieldPath": "updateSource", "order": "ASCENDING" },
         { "fieldPath": "symbol", "order": "ASCENDING" }
       ]
+    },
+    {
+      "collectionGroup": "bridgeCorrections",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "status", "order": "ASCENDING" },
+        { "fieldPath": "createdAt", "order": "ASCENDING" }
+      ]
     }
   ],
   "fieldOverrides": [

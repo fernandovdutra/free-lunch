@@ -3,6 +3,7 @@ import { useRecategorizeTransactions } from '@/hooks/useBankConnection';
 import { CategorizationRulesCard } from '@/components/settings/CategorizationRulesCard';
 import { BuiltInRulesCard } from '@/components/settings/BuiltInRulesCard';
 import { CategorizationReviewCard } from '@/components/settings/CategorizationReviewCard';
+import { BridgeReviewCard } from '@/components/settings/BridgeReviewCard';
 import { useCategories } from '@/hooks/useCategories';
 import { MERCHANT_GROUPS } from '@/data/merchantGroups';
 import { useToast } from '@/components/ui/toaster';
@@ -118,6 +119,10 @@ export function SettingsCategorization() {
 
       <div id="review" className="px-4 pt-8 pb-4 scroll-mt-16">
         <CategorizationReviewCard categories={categories} />
+      </div>
+
+      <div id="bridge-review" className="px-4 pt-2 pb-4 scroll-mt-16">
+        <BridgeReviewCard categories={categories} />
       </div>
 
       <div id="rules" className="px-4 pt-8 pb-4 scroll-mt-16">

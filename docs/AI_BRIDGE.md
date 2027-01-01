@@ -16,11 +16,22 @@ Lunch and an external AI exchange files in a Google Drive folder.
   it into the `bridgeCorrections` review queue. **Importing never applies a
   change.** Each item is approved or rejected individually
   (`approveBridgeCorrection` / `rejectBridgeCorrection` callables, rendered
-  by a Settings review card); applying goes through the same write logic as
-  the MCP write tools, writes a `bridgeOperations` audit record, and can be
-  undone (`undoBridgeCorrection`) within 90 days while the transaction is
+  by the "Bridge review" card on the Settings → Categorization screen);
+  applying goes through the same write logic as the MCP write tools, writes
+  a `bridgeOperations` audit record, and can be undone
+  (`undoBridgeCorrection`) within 90 days while the transaction is
   untouched since. Items whose transaction changed since the snapshot are
   parked as `stale`, never forced.
+- A correction can change the category, the split allocation, tags and the
+  note, and — since the reimbursement extension — the reimbursement
+  marking: `setReimbursement` writes a complete marking in the app's own
+  `ReimbursementInfo` shape (`type: 'work' | 'personal'` — the data model
+  has no other type — `status: 'pending' | 'cleared'`, optional `amount`,
+  `linkedTransactionId`, `note`; the server stamps `clearedAt`), and
+  `clearReimbursement: true` removes a marking. Both are validated at
+  import (no markings on split transactions, cent-exact amounts at or
+  below the transaction amount, linked transactions must exist) and are
+  covered by the same audit/undo machinery as every other field.
 
 ## Switching it on
 
