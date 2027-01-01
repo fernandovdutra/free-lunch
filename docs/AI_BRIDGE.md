@@ -14,7 +14,8 @@ Lunch and an external AI exchange files in a Google Drive folder.
   files (schema: `functions/src/bridge/schema.ts`). `importBridgeCorrections`
   polls every 30 minutes, validates each item against live data, and writes
   it into the `bridgeCorrections` review queue. **Importing never applies a
-  change.** Each item is approved or rejected individually
+  change — unless the file carries Fernando's chat approval (next bullet).**
+  Each queued item is approved or rejected individually
   (`approveBridgeCorrection` / `rejectBridgeCorrection` callables, rendered
   by the "Bridge review" card on the Settings → Categorization screen);
   applying goes through the same write logic as the MCP write tools, writes
@@ -22,6 +23,38 @@ Lunch and an external AI exchange files in a Google Drive folder.
   (`undoBridgeCorrection`) within 90 days while the transaction is
   untouched since. Items whose transaction changed since the snapshot are
   parked as `stale`, never forced.
+- **Chat approval (auto-apply on import)**: reviews normally happen in chat
+  with the AI, not in the app. A corrections file Fernando approved there
+  carries a top-level marker:
+
+  ```json
+  "approval": {
+    "approvedBy": "Fernando",
+    "approvedVia": "chat",
+    "approvedAt": "2027-01-01T12:00:00.000Z"
+  }
+  ```
+
+  For a file with a valid marker, the importer applies each valid item on
+  import through the exact path an in-app approval uses (same write logic,
+  same `bridgeOperations` audit record, same 90-day undo), and the queue
+  item lands directly in the terminal `applied` status with the approval
+  provenance (`approvedBy` / `approvedVia` / `approvedAt` plus the source
+  file) recorded on it, so the app's history shows the item was
+  auto-applied from a chat approval. Everything else is unchanged:
+  validation still rejects bad items, the stale lock still parks items
+  whose transaction changed since the snapshot (auto-apply never forces),
+  and an item whose apply fails is left `failed` with the error recorded,
+  without wedging the rest of the file. A **malformed** approval block
+  never triggers auto-apply: the file is imported as unapproved (items
+  queue as usual) and the problem is reported in the import summary and
+  log. Files without the block behave exactly as before.
+  **Trust model:** the marker is a plain JSON field, so it is only as
+  trustworthy as write access to the bridge Drive folder — which is held
+  solely by Fernando and the project's two service accounts. Anyone who
+  can write to that folder could already drop arbitrary unapproved
+  corrections; the marker additionally lets them mark Fernando's approval,
+  which is why the folder must never be shared more widely.
 - A correction can change the category, the split allocation, tags and the
   note, and — since the reimbursement extension — the reimbursement
   marking: `setReimbursement` writes a complete marking in the app's own

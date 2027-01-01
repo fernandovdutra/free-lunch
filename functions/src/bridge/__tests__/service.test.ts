@@ -382,6 +382,120 @@ describe('importCorrectionsContent', () => {
   });
 });
 
+const APPROVAL = {
+  approvedBy: 'Fernando',
+  approvedVia: 'chat',
+  approvedAt: '2027-01-01T12:00:00.000Z',
+};
+
+function approvedFile(fake: ReturnType<typeof seed>, corrections: unknown[]) {
+  return { ...correctionsFile(fake, corrections), approval: { ...APPROVAL } };
+}
+
+describe('auto-apply on import (chat-approved files)', () => {
+  it('applies a valid correction on import and writes the audit record', async () => {
+    const fake = seed();
+    const summary = await importCorrectionsContent(fake.db, UID, source, approvedFile(fake, [
+      { correctionId: 'c-1', transactionId: 't1', setCategoryId: 'groceries' },
+    ]));
+    expect(summary).toMatchObject({
+      fileError: null, approvalError: null, created: 1, pending: 0, autoApplied: 1,
+    });
+    // Same end state as an in-app approval: transaction written, queue item
+    // applied with the approval provenance, audit record present.
+    expect(fake.store.get(TXN)).toMatchObject({
+      categoryId: 'groceries', categorySource: 'manual', categoryConfidence: 1,
+    });
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/c-1`)).toMatchObject({
+      status: 'applied',
+      approval: APPROVAL,
+    });
+    const op = fake.store.get(`users/${UID}/bridgeOperations/c-1`);
+    expect(op).toMatchObject({ status: 'applied', transactionId: 't1', appliedFields: ['category'] });
+  });
+
+  it('auto-applies a reimbursement correction on import', async () => {
+    const fake = seedWithReimbursements();
+    const summary = await importCorrectionsContent(fake.db, UID, source, {
+      ...correctionsFile(fake, [
+        {
+          correctionId: 'r-1', transactionId: 't1',
+          setReimbursement: { type: 'work', status: 'pending', note: 'via chat' },
+        },
+      ]),
+      approval: { ...APPROVAL },
+    });
+    expect(summary).toMatchObject({ created: 1, pending: 0, autoApplied: 1 });
+    expect(fake.store.get(TXN)?.reimbursement).toMatchObject({
+      type: 'work', status: 'pending', note: 'via chat',
+    });
+    expect(fake.store.get(`users/${UID}/bridgeOperations/r-1`)).toMatchObject({
+      status: 'applied', appliedFields: ['reimbursement'],
+    });
+  });
+
+  it('parks an approved item as stale when the transaction changed since the snapshot', async () => {
+    const fake = seed();
+    const summary = await importCorrectionsContent(fake.db, UID, source, {
+      schemaVersion: 1,
+      kind: 'free-lunch-corrections',
+      approval: { ...APPROVAL },
+      corrections: [{
+        correctionId: 'c-1', transactionId: 't1',
+        expectedUpdatedAt: '2020-01-01T00:00:00.000Z',
+        setCategoryId: 'groceries', reason: 'old snapshot', confidence: 0.5,
+      }],
+    });
+    expect(summary).toMatchObject({ created: 1, stale: 1, autoApplied: 0, pending: 0 });
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/c-1`)).toMatchObject({
+      status: 'stale', statusReason: 'stale_updated_at', approval: APPROVAL,
+    });
+    expect(fake.store.get(TXN)?.categoryId).toBeNull();
+    expect(fake.store.has(`users/${UID}/bridgeOperations/c-1`)).toBe(false);
+  });
+
+  it('still rejects invalid items in an approved file instead of applying them', async () => {
+    const fake = seed();
+    const summary = await importCorrectionsContent(fake.db, UID, source, approvedFile(fake, [
+      { correctionId: 'c-1', transactionId: 't1', setCategoryId: 'nope' },
+    ]));
+    expect(summary).toMatchObject({ created: 1, rejected: 1, autoApplied: 0, pending: 0 });
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/c-1`)).toMatchObject({
+      status: 'rejected', statusReason: 'unknown_category',
+    });
+    expect(fake.store.get(TXN)?.categoryId).toBeNull();
+  });
+
+  it('queues as pending and reports the error when the approval block is malformed', async () => {
+    const fake = seed();
+    const summary = await importCorrectionsContent(fake.db, UID, source, {
+      ...correctionsFile(fake, [
+        { correctionId: 'c-1', transactionId: 't1', setCategoryId: 'groceries' },
+      ]),
+      approval: { approvedBy: 'Fernando', approvedVia: 'chat', approvedAt: 'not-a-date' },
+    });
+    expect(summary.fileError).toBeNull();
+    expect(summary.approvalError).toBeTruthy();
+    expect(summary).toMatchObject({ created: 1, pending: 1, autoApplied: 0 });
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/c-1`)).toMatchObject({
+      status: 'pending', approval: null,
+    });
+    expect(fake.store.get(TXN)?.categoryId).toBeNull();
+  });
+
+  it('leaves unapproved files queued as pending, untouched', async () => {
+    const fake = seed();
+    const summary = await importCorrectionsContent(fake.db, UID, source, correctionsFile(fake, [
+      { correctionId: 'c-1', transactionId: 't1', setCategoryId: 'groceries' },
+    ]));
+    expect(summary).toMatchObject({ created: 1, pending: 1, autoApplied: 0, approvalError: null });
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/c-1`)).toMatchObject({
+      status: 'pending', approval: null,
+    });
+    expect(fake.store.get(TXN)?.categoryId).toBeNull();
+  });
+});
+
 describe('approve / reject / undo', () => {
   async function queued(fake: ReturnType<typeof seed>, correction: Record<string, unknown>) {
     await importCorrectionsContent(fake.db, UID, source, correctionsFile(fake, [correction]));

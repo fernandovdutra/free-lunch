@@ -156,6 +156,28 @@ export type BridgeCorrection = z.infer<typeof correctionSchema>;
 export type BridgeSplit = z.infer<typeof splitSchema>;
 export type BridgeReimbursement = z.infer<typeof reimbursementSchema>;
 
+/**
+ * Chat-approval marker for a whole corrections file: Fernando reviewed the
+ * file's items in chat with the AI and approved them there, so the importer
+ * applies them on import instead of queueing them for a second, in-app
+ * approval (see docs/AI_BRIDGE.md for the trust model).
+ *
+ * The block is deliberately NOT part of `correctionsFileSchema`: it is
+ * validated separately in `parseCorrectionsFile`, so a malformed block can
+ * never fail the whole file — the file is imported as unapproved (queued as
+ * usual) and the problem is reported via `approvalError`.
+ */
+const approvalSchema = z.object({
+  /** Who approved the file (e.g. "Fernando"). */
+  approvedBy: z.string().min(1).max(200),
+  /** Where the approval happened (e.g. "chat"). */
+  approvedVia: z.string().min(1).max(200),
+  /** When the approval happened (ISO timestamp). */
+  approvedAt: z.string().datetime(),
+});
+
+export type BridgeApproval = z.infer<typeof approvalSchema>;
+
 export const correctionsFileSchema = z.object({
   schemaVersion: z.literal(CORRECTIONS_SCHEMA_VERSION),
   kind: z.literal('free-lunch-corrections'),
@@ -168,7 +190,19 @@ export const correctionsFileSchema = z.object({
 export type BridgeCorrectionsFile = z.infer<typeof correctionsFileSchema>;
 
 export type ParseCorrectionsResult =
-  | { ok: true; file: BridgeCorrectionsFile }
+  | {
+      ok: true;
+      file: BridgeCorrectionsFile;
+      /** Valid chat-approval marker, or null when the file is unapproved. */
+      approval: BridgeApproval | null;
+      /**
+       * Why a present approval block was rejected (malformed). The file is
+       * still imported, as unapproved; this is surfaced in the import
+       * summary so a broken marker never silently looks like an approval —
+       * and never triggers one either.
+       */
+      approvalError: string | null;
+    }
   | { ok: false; error: string };
 
 /** Validate an untrusted corrections payload against the file schema. */
@@ -177,5 +211,23 @@ export function parseCorrectionsFile(input: unknown): ParseCorrectionsResult {
   if (!parsed.success) {
     return { ok: false, error: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ') };
   }
-  return { ok: true, file: parsed.data };
+
+  let approval: BridgeApproval | null = null;
+  let approvalError: string | null = null;
+  if (
+    typeof input === 'object' &&
+    input !== null &&
+    'approval' in input &&
+    (input as { approval?: unknown }).approval !== undefined
+  ) {
+    const marker = approvalSchema.safeParse((input as { approval?: unknown }).approval);
+    if (marker.success) {
+      approval = marker.data;
+    } else {
+      approvalError = marker.error.issues
+        .map((i) => `approval.${i.path.join('.')}: ${i.message}`)
+        .join('; ');
+    }
+  }
+  return { ok: true, file: parsed.data, approval, approvalError };
 }

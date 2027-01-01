@@ -136,6 +136,49 @@ describe('parseCorrectionsFile', () => {
     }
   });
 
+  it('exposes a valid approval block and no approval error', () => {
+    const approval = {
+      approvedBy: 'Fernando',
+      approvedVia: 'chat',
+      approvedAt: '2027-01-01T12:00:00.000Z',
+    };
+    const result = parseCorrectionsFile({ ...fileWith([validCorrection]), approval });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.approval).toEqual(approval);
+      expect(result.approvalError).toBeNull();
+    }
+  });
+
+  it('reports no approval and no error when the block is absent', () => {
+    const result = parseCorrectionsFile(fileWith([validCorrection]));
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.approval).toBeNull();
+      expect(result.approvalError).toBeNull();
+    }
+  });
+
+  it('never accepts a malformed approval block, but still parses the file', () => {
+    const malformed: unknown[] = [
+      { approvedBy: '', approvedVia: 'chat', approvedAt: '2027-01-01T12:00:00.000Z' },
+      { approvedBy: 'Fernando', approvedVia: 'chat', approvedAt: 'yesterday' },
+      { approvedBy: 'Fernando', approvedAt: '2027-01-01T12:00:00.000Z' },
+      'Fernando approved this',
+      null,
+      42,
+    ];
+    for (const approval of malformed) {
+      const result = parseCorrectionsFile({ ...fileWith([validCorrection]), approval });
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.approval).toBeNull();
+        expect(result.approvalError).toBeTruthy();
+        expect(result.file.corrections).toHaveLength(1);
+      }
+    }
+  });
+
   it('rejects malformed reimbursement markings', () => {
     const base = { ...validCorrection, setCategoryId: undefined };
     // 'shared' is not a type in the app's data model.
