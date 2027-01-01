@@ -1,6 +1,7 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { useLocation } from 'react-router-dom';
 import { PhosphorButton } from '@/components/redesign';
+import { hardReload, hardReloadOncePerWindow, isChunkLoadError } from '@/lib/hardReload';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -22,7 +23,10 @@ interface ErrorBoundaryState {
  * whole app).
  *
  * Also catches lazy-route chunk load failures (e.g. a stale deploy where old
- * chunk URLs 404), for which "Reload app" fetches the fresh index.
+ * chunk URLs no longer exist and the hosting rewrite answers them with
+ * index.html). Those recover automatically via a guarded hard reload that
+ * drops the service worker and caches (see lib/hardReload); "Reload app"
+ * runs the same hard reload manually.
  */
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
   state: ErrorBoundaryState = { error: null };
@@ -34,6 +38,13 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   componentDidCatch(error: Error, info: ErrorInfo) {
     // Keep render crashes visible in the console for debugging/monitoring.
     console.error('ErrorBoundary caught a render error:', error, info.componentStack);
+    if (isChunkLoadError(error)) {
+      // Stale deploy: the shell in this tab references chunks that no
+      // longer exist. Recover without waiting for a tap; the guard in
+      // hardReloadOncePerWindow keeps a genuinely broken deploy from
+      // looping, in which case this fallback stays up.
+      hardReloadOncePerWindow();
+    }
   }
 
   componentDidUpdate(prevProps: ErrorBoundaryProps) {
@@ -47,7 +58,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   };
 
   handleReload = () => {
-    window.location.reload();
+    hardReload();
   };
 
   render() {
