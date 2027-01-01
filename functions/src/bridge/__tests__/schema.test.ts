@@ -96,4 +96,66 @@ describe('parseCorrectionsFile', () => {
     expect(parseCorrectionsFile('nope').ok).toBe(false);
     expect(parseCorrectionsFile([1, 2]).ok).toBe(false);
   });
+
+  it('accepts reimbursement corrections (set and clear)', () => {
+    const result = parseCorrectionsFile(
+      fileWith([
+        {
+          ...validCorrection,
+          correctionId: 'r-1',
+          setCategoryId: undefined,
+          setReimbursement: { type: 'work', status: 'pending' },
+        },
+        {
+          ...validCorrection,
+          correctionId: 'r-2',
+          setCategoryId: undefined,
+          setReimbursement: {
+            type: 'personal',
+            status: 'cleared',
+            amount: 40,
+            linkedTransactionId: 'txn-9',
+            note: 'Repaid by employer',
+          },
+        },
+        {
+          ...validCorrection,
+          correctionId: 'r-3',
+          setCategoryId: undefined,
+          clearReimbursement: true,
+        },
+      ])
+    );
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.file.corrections[0].setReimbursement).toEqual({
+        type: 'work',
+        status: 'pending',
+      });
+      expect(result.file.corrections[2].clearReimbursement).toBe(true);
+    }
+  });
+
+  it('rejects malformed reimbursement markings', () => {
+    const base = { ...validCorrection, setCategoryId: undefined };
+    // 'shared' is not a type in the app's data model.
+    expect(
+      parseCorrectionsFile(
+        fileWith([{ ...base, setReimbursement: { type: 'shared', status: 'pending' } }])
+      ).ok
+    ).toBe(false);
+    expect(
+      parseCorrectionsFile(
+        fileWith([{ ...base, setReimbursement: { type: 'work', status: 'done' } }])
+      ).ok
+    ).toBe(false);
+    expect(
+      parseCorrectionsFile(
+        fileWith([{ ...base, setReimbursement: { type: 'work', status: 'pending', amount: -5 } }])
+      ).ok
+    ).toBe(false);
+    expect(
+      parseCorrectionsFile(fileWith([{ ...base, clearReimbursement: false }])).ok
+    ).toBe(false);
+  });
 });

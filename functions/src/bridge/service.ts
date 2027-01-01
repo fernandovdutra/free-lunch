@@ -169,6 +169,46 @@ export async function importCorrectionsContent(
         }
       }
 
+      if (status === 'pending' && correction.setReimbursement !== undefined) {
+        // Reimbursement validation mirrors the guards the app's own
+        // reimbursement writes enforce (useMarkAsReimbursable /
+        // recordReimbursement): no markings on split transactions, amounts
+        // cent-exact and never above the transaction amount, and a linked
+        // transaction that actually exists.
+        const r = correction.setReimbursement;
+        if (correction.clearReimbursement !== undefined || correction.setSplits !== undefined) {
+          status = 'rejected';
+          statusReason = 'conflicting_fields';
+        } else if (data.isSplit === true) {
+          status = 'rejected';
+          statusReason = 'transaction_is_split';
+        } else if (
+          r.amount !== undefined &&
+          (Math.abs(Math.round(r.amount * 100) - r.amount * 100) > 0.000001 ||
+            Math.round(r.amount * 100) > cents(Math.abs(data.amount ?? 0)))
+        ) {
+          status = 'rejected';
+          statusReason = 'invalid_reimbursement_amount';
+        } else if (r.linkedTransactionId != null) {
+          const linkedId = r.linkedTransactionId;
+          const linkedSnap =
+            linkedId === correction.transactionId || linkedId.includes('/')
+              ? null
+              : await owner.collection('transactions').doc(linkedId).get();
+          if (!linkedSnap || !linkedSnap.exists) {
+            status = 'rejected';
+            statusReason = 'unknown_linked_transaction';
+          }
+        }
+      } else if (
+        status === 'pending' &&
+        correction.clearReimbursement !== undefined &&
+        correction.setSplits !== undefined
+      ) {
+        status = 'rejected';
+        statusReason = 'conflicting_fields';
+      }
+
       if (status === 'pending' && seenTransactions.has(correction.transactionId)) {
         // Two valid corrections for one transaction in a single file would
         // race on the same optimistic lock; queue only the first.
@@ -198,6 +238,18 @@ export async function importCorrectionsContent(
     if (correction.addTags !== undefined) proposed.addTags = correction.addTags;
     if (correction.removeTags !== undefined) proposed.removeTags = correction.removeTags;
     if (correction.setNote !== undefined) proposed.setNote = correction.setNote;
+    if (correction.setReimbursement !== undefined) {
+      proposed.setReimbursement = {
+        type: correction.setReimbursement.type,
+        status: correction.setReimbursement.status,
+        ...(correction.setReimbursement.amount !== undefined
+          ? { amount: correction.setReimbursement.amount }
+          : {}),
+        linkedTransactionId: correction.setReimbursement.linkedTransactionId ?? null,
+        note: correction.setReimbursement.note ?? null,
+      };
+    }
+    if (correction.clearReimbursement !== undefined) proposed.clearReimbursement = true;
 
     await ref.set({
       correctionId: correction.correctionId,
@@ -297,6 +349,12 @@ export async function approveBridgeCorrection(db: Firestore, ownerId: string, co
     ...(proposed.addTags !== undefined ? { addTags: proposed.addTags as string[] } : {}),
     ...(proposed.removeTags !== undefined ? { removeTags: proposed.removeTags as string[] } : {}),
     ...(proposed.setNote !== undefined ? { setNote: proposed.setNote as string | null } : {}),
+    ...(proposed.setReimbursement !== undefined
+      ? { setReimbursement: proposed.setReimbursement as BridgeCorrection['setReimbursement'] }
+      : {}),
+    ...(proposed.clearReimbursement !== undefined
+      ? { clearReimbursement: true as const }
+      : {}),
     reason: data.reason as string,
     confidence: data.confidence as number,
   };
@@ -385,6 +443,12 @@ export async function undoBridgeCorrection(db: Firestore, ownerId: string, corre
     }
     if (appliedFields.includes('tags') && !sameValue(current.tags, after.tags)) return false;
     if (appliedFields.includes('note') && current.note !== after.note) return false;
+    if (
+      appliedFields.includes('reimbursement') &&
+      !sameValue(current.reimbursement, after.reimbursement)
+    ) {
+      return false;
+    }
 
     const update: Record<string, unknown> = { updatedAt: FieldValue.serverTimestamp() };
     if (appliedFields.includes('category')) {
@@ -399,6 +463,9 @@ export async function undoBridgeCorrection(db: Firestore, ownerId: string, corre
     }
     if (appliedFields.includes('tags')) update.tags = before.tags;
     if (appliedFields.includes('note')) update.note = before.note;
+    if (appliedFields.includes('reimbursement')) {
+      update.reimbursement = before.reimbursement;
+    }
     tx.update(txnRef, update);
     return true;
   });

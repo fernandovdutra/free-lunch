@@ -92,6 +92,27 @@ const splitSchema = z.object({
   note: z.string().nullable().optional(),
 });
 
+/**
+ * Reimbursement marking to write onto the transaction, mirroring the shape
+ * the app itself stores (`ReimbursementInfo` in src/types/index.ts). The
+ * object describes the complete desired marking:
+ * - `type` is the app's closed union ('work' | 'personal'); the data model
+ *   has no third type, so the bridge cannot invent one.
+ * - `status` is 'pending' (awaiting repayment) or 'cleared' (repaid).
+ * - An omitted `amount` means the full transaction amount (the stored
+ *   convention omits the field for full reimbursements).
+ * - An omitted/null `linkedTransactionId` or `note` clears that field.
+ * - `clearedAt` is never taken from the file; the server stamps it when a
+ *   marking transitions to cleared, and clears it for pending.
+ */
+const reimbursementSchema = z.object({
+  type: z.enum(['work', 'personal']),
+  status: z.enum(['pending', 'cleared']),
+  amount: z.number().finite().positive().optional(),
+  linkedTransactionId: z.string().min(1).max(256).nullable().optional(),
+  note: z.string().max(2000).nullable().optional(),
+});
+
 export const correctionSchema = z
   .object({
     /** Unique per correction; the Firestore doc ID, which makes retries safe. */
@@ -111,6 +132,10 @@ export const correctionSchema = z
     removeTags: z.array(z.string().min(1).max(80)).max(50).optional(),
     /** Note to set; null clears it. Omit = unchanged. */
     setNote: z.string().max(4000).nullable().optional(),
+    /** Reimbursement marking to set (see reimbursementSchema). Omit = unchanged. */
+    setReimbursement: reimbursementSchema.optional(),
+    /** Remove the reimbursement marking entirely. Omit = unchanged. */
+    clearReimbursement: z.literal(true).optional(),
     /** The reviewing AI's human-readable explanation. */
     reason: z.string().min(1).max(2000),
     confidence: z.number().min(0).max(1),
@@ -121,12 +146,15 @@ export const correctionSchema = z
       c.setSplits !== undefined ||
       (c.addTags?.length ?? 0) > 0 ||
       (c.removeTags?.length ?? 0) > 0 ||
-      c.setNote !== undefined,
+      c.setNote !== undefined ||
+      c.setReimbursement !== undefined ||
+      c.clearReimbursement !== undefined,
     { message: 'Correction proposes no change' }
   );
 
 export type BridgeCorrection = z.infer<typeof correctionSchema>;
 export type BridgeSplit = z.infer<typeof splitSchema>;
+export type BridgeReimbursement = z.infer<typeof reimbursementSchema>;
 
 export const correctionsFileSchema = z.object({
   schemaVersion: z.literal(CORRECTIONS_SCHEMA_VERSION),

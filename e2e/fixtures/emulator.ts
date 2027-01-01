@@ -53,6 +53,18 @@ export async function setDoc(path: string, fields: Record<string, FirestoreValue
   if (!r.ok) throw new Error(`setDoc ${path}: ${r.status} ${await r.text()}`);
 }
 
+/** Reads one document back (parsed REST fields + its updateTime). */
+export async function getDoc(
+  path: string
+): Promise<{ fields: Record<string, any>; updateTime: string } | null> {
+  const url = `http://${FIRESTORE_HOST}/v1/projects/${projectId()}/databases/(default)/documents/${path}`;
+  const r = await fetch(url, { headers: AUTH_HEADERS });
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(`getDoc ${path}: ${r.status} ${await r.text()}`);
+  const j = (await r.json()) as { fields?: Record<string, any>; updateTime?: string };
+  return { fields: j.fields ?? {}, updateTime: j.updateTime ?? '' };
+}
+
 /** Remove a staged document. Missing documents are not an error. */
 export async function deleteDoc(path: string): Promise<void> {
   const url = `http://${FIRESTORE_HOST}/v1/projects/${projectId()}/databases/(default)/documents/${path}`;

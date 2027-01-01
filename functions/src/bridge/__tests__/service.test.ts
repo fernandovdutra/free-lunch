@@ -479,3 +479,254 @@ describe('approve / reject / undo', () => {
     expect(queue[0]).toMatchObject({ correctionId: 'c-1', status: 'pending' });
   });
 });
+
+const TXN_INCOME = `users/${UID}/transactions/t2`;
+const TXN_MARKED = `users/${UID}/transactions/t3`;
+const TXN_SPLIT = `users/${UID}/transactions/t4`;
+
+function seedWithReimbursements() {
+  return createFakeDb({
+    [TXN]: {
+      description: 'Albert Heijn',
+      counterparty: 'Albert Heijn',
+      amount: -55.5,
+      currency: 'EUR',
+      categoryId: null,
+      categorySource: 'auto',
+      categoryConfidence: 0.4,
+      isSplit: false,
+      splits: null,
+      tags: [],
+      note: null,
+      reimbursement: null,
+      date: { toDate: () => new Date('2026-12-30T10:00:00.000Z') },
+    },
+    [TXN_INCOME]: {
+      description: 'Employer repayment',
+      counterparty: 'ACME BV',
+      amount: 55.5,
+      currency: 'EUR',
+      categoryId: null,
+      categorySource: 'auto',
+      categoryConfidence: 0,
+      isSplit: false,
+      splits: null,
+      tags: [],
+      note: null,
+      reimbursement: null,
+      date: { toDate: () => new Date('2026-12-31T10:00:00.000Z') },
+    },
+    [TXN_MARKED]: {
+      description: 'Train ticket',
+      counterparty: 'NS',
+      amount: -20,
+      currency: 'EUR',
+      categoryId: null,
+      categorySource: 'auto',
+      categoryConfidence: 0.4,
+      isSplit: false,
+      splits: null,
+      tags: [],
+      note: null,
+      reimbursement: {
+        type: 'personal',
+        note: null,
+        status: 'pending',
+        linkedTransactionId: null,
+        clearedAt: null,
+      },
+      date: { toDate: () => new Date('2026-12-29T10:00:00.000Z') },
+    },
+    [TXN_SPLIT]: {
+      description: 'Split bill',
+      counterparty: 'Restaurant',
+      amount: -55.5,
+      currency: 'EUR',
+      categoryId: null,
+      categorySource: 'auto',
+      categoryConfidence: 0.4,
+      isSplit: true,
+      splits: [
+        { amount: 30, categoryId: 'groceries', note: null },
+        { amount: 25.5, categoryId: 'household', note: null },
+      ],
+      tags: [],
+      note: null,
+      reimbursement: null,
+      date: { toDate: () => new Date('2026-12-28T10:00:00.000Z') },
+    },
+    [CAT_GROCERIES]: { name: 'Groceries', parentId: null },
+    [CAT_HOUSEHOLD]: { name: 'Household', parentId: null },
+  });
+}
+
+describe('reimbursement corrections', () => {
+  it('queues a setReimbursement correction with a normalised proposal', async () => {
+    const fake = seedWithReimbursements();
+    const summary = await importCorrectionsContent(fake.db, UID, source, correctionsFile(fake, [
+      {
+        correctionId: 'r-1', transactionId: 't1',
+        setReimbursement: { type: 'work', status: 'pending' },
+      },
+    ]));
+    expect(summary).toMatchObject({ fileError: null, created: 1, pending: 1 });
+    const item = fake.store.get(`users/${UID}/bridgeCorrections/r-1`);
+    expect(item).toMatchObject({
+      status: 'pending',
+      proposed: {
+        setReimbursement: {
+          type: 'work', status: 'pending', linkedTransactionId: null, note: null,
+        },
+      },
+    });
+    expect(item?.before).toMatchObject({ reimbursement: null });
+  });
+
+  it('rejects conflicting, oversized, fractional and mislinked reimbursement proposals', async () => {
+    const fake = seedWithReimbursements();
+    const summary = await importCorrectionsContent(fake.db, UID, source, {
+      schemaVersion: 1,
+      kind: 'free-lunch-corrections',
+      corrections: [
+        {
+          correctionId: 'r-1', transactionId: 't1', expectedUpdatedAt: fake.isoOf(TXN),
+          setReimbursement: { type: 'work', status: 'pending' }, clearReimbursement: true,
+          reason: 'both', confidence: 0.5,
+        },
+        {
+          correctionId: 'r-2', transactionId: 't1', expectedUpdatedAt: fake.isoOf(TXN),
+          setReimbursement: { type: 'work', status: 'pending', amount: 60 },
+          reason: 'too much', confidence: 0.5,
+        },
+        {
+          correctionId: 'r-3', transactionId: 't1', expectedUpdatedAt: fake.isoOf(TXN),
+          setReimbursement: { type: 'work', status: 'pending', amount: 10.005 },
+          reason: 'fractional cents', confidence: 0.5,
+        },
+        {
+          correctionId: 'r-4', transactionId: 't1', expectedUpdatedAt: fake.isoOf(TXN),
+          setReimbursement: { type: 'work', status: 'cleared', linkedTransactionId: 'nope' },
+          reason: 'ghost link', confidence: 0.5,
+        },
+        {
+          correctionId: 'r-5', transactionId: 't4', expectedUpdatedAt: fake.isoOf(TXN_SPLIT),
+          setReimbursement: { type: 'work', status: 'pending' },
+          reason: 'split txn', confidence: 0.5,
+        },
+        {
+          correctionId: 'r-6', transactionId: 't1', expectedUpdatedAt: fake.isoOf(TXN),
+          setReimbursement: { type: 'work', status: 'pending' },
+          setSplits: [
+            { amount: 30, categoryId: 'groceries' },
+            { amount: 25.5, categoryId: 'household' },
+          ],
+          reason: 'split + reimburse', confidence: 0.5,
+        },
+      ],
+    });
+    expect(summary).toMatchObject({ created: 6, pending: 0, rejected: 6 });
+    const reason = (id: string) =>
+      fake.store.get(`users/${UID}/bridgeCorrections/${id}`)?.statusReason;
+    expect(reason('r-1')).toBe('conflicting_fields');
+    expect(reason('r-2')).toBe('invalid_reimbursement_amount');
+    expect(reason('r-3')).toBe('invalid_reimbursement_amount');
+    expect(reason('r-4')).toBe('unknown_linked_transaction');
+    expect(reason('r-5')).toBe('transaction_is_split');
+    expect(reason('r-6')).toBe('conflicting_fields');
+  });
+
+  it('applies a pending marking on approval and audits it', async () => {
+    const fake = seedWithReimbursements();
+    await importCorrectionsContent(fake.db, UID, source, correctionsFile(fake, [
+      {
+        correctionId: 'r-1', transactionId: 't1',
+        setReimbursement: { type: 'work', status: 'pending', note: 'via bridge' },
+      },
+    ]));
+    const result = await approveBridgeCorrection(fake.db, UID, 'r-1');
+    expect(result).toEqual({ correctionId: 'r-1', status: 'applied' });
+    expect(fake.store.get(TXN)?.reimbursement).toEqual({
+      type: 'work',
+      note: 'via bridge',
+      status: 'pending',
+      linkedTransactionId: null,
+      clearedAt: null,
+    });
+    const op = fake.store.get(`users/${UID}/bridgeOperations/r-1`);
+    expect(op).toMatchObject({ status: 'applied', appliedFields: ['reimbursement'] });
+    expect(op?.before).toMatchObject({ reimbursement: null });
+    expect(op?.after).toMatchObject({
+      reimbursement: { type: 'work', status: 'pending' },
+    });
+  });
+
+  it('applies a cleared marking with amount and link, stamping clearedAt', async () => {
+    const fake = seedWithReimbursements();
+    await importCorrectionsContent(fake.db, UID, source, correctionsFile(fake, [
+      {
+        correctionId: 'r-1', transactionId: 't1',
+        setReimbursement: {
+          type: 'work', status: 'cleared', amount: 55.5, linkedTransactionId: 't2',
+        },
+      },
+    ]));
+    await approveBridgeCorrection(fake.db, UID, 'r-1');
+    const reimbursement = fake.store.get(TXN)?.reimbursement as Record<string, unknown>;
+    expect(reimbursement).toMatchObject({
+      type: 'work', status: 'cleared', amount: 55.5, linkedTransactionId: 't2',
+    });
+    expect(reimbursement.clearedAt).not.toBeNull();
+  });
+
+  it('clears an existing marking via clearReimbursement', async () => {
+    const fake = seedWithReimbursements();
+    await importCorrectionsContent(fake.db, UID, source, {
+      schemaVersion: 1,
+      kind: 'free-lunch-corrections',
+      corrections: [{
+        correctionId: 'r-1', transactionId: 't3', expectedUpdatedAt: fake.isoOf(TXN_MARKED),
+        clearReimbursement: true, reason: 'not reimbursable after all', confidence: 0.8,
+      }],
+    });
+    await approveBridgeCorrection(fake.db, UID, 'r-1');
+    expect(fake.store.get(TXN_MARKED)?.reimbursement).toBeNull();
+  });
+
+  it('undoes a reimbursement marking and conflicts after a later manual change', async () => {
+    const fake = seedWithReimbursements();
+    await importCorrectionsContent(fake.db, UID, source, {
+      schemaVersion: 1,
+      kind: 'free-lunch-corrections',
+      corrections: [{
+        correctionId: 'r-1', transactionId: 't3', expectedUpdatedAt: fake.isoOf(TXN_MARKED),
+        setReimbursement: { type: 'work', status: 'pending' },
+        reason: 'actually work', confidence: 0.9,
+      }],
+    });
+    await approveBridgeCorrection(fake.db, UID, 'r-1');
+    expect(fake.store.get(TXN_MARKED)?.reimbursement).toMatchObject({ type: 'work' });
+    const undone = await undoBridgeCorrection(fake.db, UID, 'r-1');
+    expect(undone).toEqual({ correctionId: 'r-1', status: 'undone', conflict: false });
+    expect(fake.store.get(TXN_MARKED)?.reimbursement).toMatchObject({ type: 'personal' });
+
+    // Re-apply on a fresh correction, then change the marking by hand:
+    // undo must refuse and leave the manual value alone.
+    await importCorrectionsContent(fake.db, UID, source, {
+      schemaVersion: 1,
+      kind: 'free-lunch-corrections',
+      corrections: [{
+        correctionId: 'r-2', transactionId: 't3', expectedUpdatedAt: fake.isoOf(TXN_MARKED),
+        setReimbursement: { type: 'work', status: 'pending' },
+        reason: 'again', confidence: 0.9,
+      }],
+    });
+    await approveBridgeCorrection(fake.db, UID, 'r-2');
+    fake.store.set(TXN_MARKED, {
+      ...fake.store.get(TXN_MARKED)!,
+      reimbursement: { type: 'personal', note: 'manual', status: 'pending', linkedTransactionId: null, clearedAt: null },
+    });
+    const conflict = await undoBridgeCorrection(fake.db, UID, 'r-2');
+    expect(conflict).toMatchObject({ status: 'applied', conflict: true });
+    expect(fake.store.get(TXN_MARKED)?.reimbursement).toMatchObject({ note: 'manual' });
+  });
+});
