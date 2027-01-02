@@ -358,3 +358,60 @@ export async function stageTransactionsData(): Promise<void> {
 export async function removeTransactionsData(): Promise<void> {
   await deleteDoc(`users/${TEST_UID}/transactions/${STAGED_TRANSACTION.id}`);
 }
+
+// ---------------------------------------------------------------------------
+// Spending Explorer
+// ---------------------------------------------------------------------------
+
+export const STAGED_SPENDING_EXPLORER = {
+  groceriesId: 'e2e-spending-groceries',
+  groceriesMerchant: 'E2E Spending Groceries',
+  groceriesAmount: 36.4,
+  coffeeId: 'e2e-spending-coffee',
+  coffeeMerchant: 'E2E Spending Espresso',
+  coffeeAmount: 6.5,
+};
+
+/**
+ * Stage deterministic current-month Food & Drink transactions for the Spending
+ * Explorer spec so it never depends on random seed dates landing in the current
+ * month (early in a month `scripts/seed-emulator.mjs` can skip all food
+ * templates). Uses `food-groceries` (budgeted) and `food-coffee` (unbudgeted),
+ * leaving `food-restaurants` untouched so parallel `reimbursements.spec.ts`
+ * budget-progress assertions never race with this fixture.
+ */
+export async function stageSpendingExplorerData(): Promise<void> {
+  const base = `users/${TEST_UID}/transactions`;
+  await Promise.all([
+    setDoc(
+      `${base}/${STAGED_SPENDING_EXPLORER.groceriesId}`,
+      txnFields({
+        date: dayOfThisMonth(1),
+        description: STAGED_SPENDING_EXPLORER.groceriesMerchant,
+        counterparty: STAGED_SPENDING_EXPLORER.groceriesMerchant,
+        amount: -STAGED_SPENDING_EXPLORER.groceriesAmount,
+        categoryId: 'food-groceries',
+        reimbursement: null,
+      })
+    ),
+    setDoc(
+      `${base}/${STAGED_SPENDING_EXPLORER.coffeeId}`,
+      txnFields({
+        date: dayOfThisMonth(1),
+        description: STAGED_SPENDING_EXPLORER.coffeeMerchant,
+        counterparty: STAGED_SPENDING_EXPLORER.coffeeMerchant,
+        amount: -STAGED_SPENDING_EXPLORER.coffeeAmount,
+        categoryId: 'food-coffee',
+        reimbursement: null,
+      })
+    ),
+  ]);
+}
+
+export async function removeStagedSpendingExplorerData(): Promise<void> {
+  const base = `users/${TEST_UID}/transactions`;
+  await Promise.all([
+    deleteDoc(`${base}/${STAGED_SPENDING_EXPLORER.groceriesId}`),
+    deleteDoc(`${base}/${STAGED_SPENDING_EXPLORER.coffeeId}`),
+  ]);
+}
