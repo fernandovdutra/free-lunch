@@ -399,8 +399,8 @@ export async function rejectBridgeCorrection(
     const snap = await tx.get(ref);
     if (!snap.exists) throw new Error(`Bridge correction not found: ${correctionId}`);
     const data = snap.data()!;
-    if (data.status !== 'pending') {
-      throw new Error(`Correction is not pending (status: ${data.status})`);
+    if (data.status !== 'pending' && data.status !== 'stale') {
+      throw new Error(`Correction is not pending or stale (status: ${data.status})`);
     }
     const existingClaim = data.applyClaim as
       | { id?: string; expiresAt?: { toMillis?: () => number } }
@@ -408,9 +408,10 @@ export async function rejectBridgeCorrection(
     if (existingClaim?.id && (existingClaim.expiresAt?.toMillis?.() ?? 0) > nowMs) {
       throw new Error(`Correction is already being applied: ${correctionId}`);
     }
+    const verb = data.status === 'stale' ? 'dismissed' : 'rejected';
     tx.update(ref, {
       status: 'rejected',
-      statusReason: actorId === ownerId ? 'rejected_by_owner' : 'rejected_by_editor',
+      statusReason: actorId === ownerId ? `${verb}_by_owner` : `${verb}_by_editor`,
       applyClaim: FieldValue.delete(),
       decidedBy: actorId,
       decidedAt: FieldValue.serverTimestamp(),

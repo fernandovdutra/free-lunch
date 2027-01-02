@@ -644,6 +644,28 @@ describe('approve / reject / undo', () => {
     await expect(rejectBridgeCorrection(fake.db, UID, 'c-1')).rejects.toThrow('not pending');
   });
 
+  it('dismisses a stale item without touching the transaction', async () => {
+    const fake = seed();
+    await queued(fake, { correctionId: 'c-stale', transactionId: 't1', setNote: 'hello' });
+    fake.bump(TXN);
+    await approveBridgeCorrection(fake.db, UID, 'c-stale');
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/c-stale`)).toMatchObject({
+      status: 'stale',
+    });
+
+    await expect(rejectBridgeCorrection(fake.db, UID, 'c-stale', 'editor-7')).resolves.toEqual({
+      correctionId: 'c-stale',
+      status: 'rejected',
+    });
+    expect(fake.store.get(`users/${UID}/bridgeCorrections/c-stale`)).toMatchObject({
+      status: 'rejected',
+      statusReason: 'dismissed_by_editor',
+      decidedBy: 'editor-7',
+    });
+    expect(fake.store.get(TXN)?.note).toBeNull();
+    await expect(rejectBridgeCorrection(fake.db, UID, 'c-stale')).rejects.toThrow('not pending');
+  });
+
   it('undoes an applied correction and reports conflicts after later edits', async () => {
     const fake = seed();
     await queued(fake, { correctionId: 'c-1', transactionId: 't1', setNote: 'from AI' });

@@ -29,6 +29,24 @@
 
 export const AMSTERDAM_TIME_ZONE = 'Europe/Amsterdam';
 
+const amsterdamDateFormatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: AMSTERDAM_TIME_ZONE,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+/**
+ * Format an instant (ISO string or Date) as `YYYY-MM-DD` in Europe/Amsterdam.
+ * Returns `null` for missing or unparseable inputs.
+ */
+export function formatAmsterdamDate(value: string | Date | null | undefined): string | null {
+  if (!value) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  return amsterdamDateFormatter.format(date);
+}
+
 const wallClockFormatter = new Intl.DateTimeFormat('en-US', {
   timeZone: AMSTERDAM_TIME_ZONE,
   year: 'numeric',
