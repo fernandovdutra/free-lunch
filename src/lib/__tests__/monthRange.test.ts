@@ -9,6 +9,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   amsterdamMonthRange,
+  formatAmsterdamDate,
   fromAmsterdamWallClock,
   monthRangeFor,
   monthRangeSpanning,
@@ -158,5 +159,23 @@ describe('timezone robustness', () => {
     const { startDate, endDate } = amsterdamMonthRange(2026, 5);
     expect(new Date(startDate.toISOString()).getTime()).toBe(startDate.getTime());
     expect(new Date(endDate.toISOString()).getTime()).toBe(endDate.getTime());
+  });
+});
+
+describe('formatAmsterdamDate', () => {
+  it('formats UTC instants on the Europe/Amsterdam calendar across CET and CEST', () => {
+    // 23:30 UTC in winter (CET, UTC+1) is 00:30 the next day in Amsterdam.
+    expect(formatAmsterdamDate('2026-12-30T23:30:00.000Z')).toBe('2026-12-31');
+    // 22:30 UTC in summer (CEST, UTC+2) is 00:30 the next day in Amsterdam.
+    expect(formatAmsterdamDate('2026-06-30T22:30:00.000Z')).toBe('2026-07-01');
+    // Mid-day UTC stays on the same calendar day.
+    expect(formatAmsterdamDate(new Date('2026-05-15T10:00:00.000Z'))).toBe('2026-05-15');
+  });
+
+  it('returns null for missing or invalid values', () => {
+    expect(formatAmsterdamDate(null)).toBeNull();
+    expect(formatAmsterdamDate(undefined)).toBeNull();
+    expect(formatAmsterdamDate('')).toBeNull();
+    expect(formatAmsterdamDate('not-a-date')).toBeNull();
   });
 });

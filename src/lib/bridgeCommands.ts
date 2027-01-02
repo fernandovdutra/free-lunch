@@ -3,9 +3,9 @@ import { functions } from './firebase';
 
 /**
  * Client wrappers for the AI bridge review queue callables
- * (functions/src/handlers/bridgeCommands.ts). The queue holds corrections
- * an external AI proposed through the Drive bridge; nothing is applied
- * until the owner approves an item here.
+ * (functions/src/handlers/bridgeCommands.ts). Unapproved corrections wait
+ * in the queue for manual review; chat-approved corrections are applied
+ * automatically on import and remain undoable from history.
  */
 
 export interface BridgeReimbursementProposal {
@@ -35,6 +35,12 @@ export interface BridgeReviewTransaction {
   categoryId: string | null;
 }
 
+export interface BridgeApprovalInfo {
+  approvedBy: string;
+  approvedVia: string;
+  approvedAt: string;
+}
+
 export interface BridgeReviewItem {
   id: string;
   correctionId: string;
@@ -45,6 +51,8 @@ export interface BridgeReviewItem {
   confidence: number;
   createdBy: string | null;
   forSnapshot: string | null;
+  sourceFileName?: string | null;
+  approval?: BridgeApprovalInfo | null;
   proposed: BridgeProposedChange;
   transaction: BridgeReviewTransaction | null;
 }
