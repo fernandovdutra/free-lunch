@@ -53,6 +53,8 @@ export function TransactionFilters({
   const [searchInput, setSearchInput] = useState(filters.searchText ?? '');
   const filtersRef = useRef(filters);
   filtersRef.current = filters;
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Last value this input pushed up — lets the sync effect distinguish a
   // genuine external change (sessionStorage restore, deep-link) from the
@@ -83,11 +85,11 @@ export function TransactionFilters({
       lastPropagatedRef.current = trimmed;
       const current = filtersRef.current;
       if (trimmed) {
-        onChange({ ...current, searchText: trimmed });
+        onChangeRef.current({ ...current, searchText: trimmed });
       } else {
         const { searchText: _drop, ...rest } = current;
         void _drop;
-        onChange(rest);
+        onChangeRef.current(rest);
       }
     }, 250);
   };

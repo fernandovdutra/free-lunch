@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { monthRangeSpanning } from '@/lib/monthRange';
 import { TransactionFilters } from '@/components/transactions/TransactionFilters';
@@ -14,7 +14,7 @@ import {
   type TransactionFilters as Filters,
 } from '@/hooks/useTransactions';
 import { useMonth } from '@/contexts/MonthContext';
-import type { TransactionFormData } from '@/types';
+import type { Transaction, TransactionFormData } from '@/types';
 
 const FILTERS_STORAGE_KEY = 'transactions-filters';
 const FILTER_KEYS = [
@@ -50,6 +50,31 @@ export function Transactions() {
   const { selectedMonth } = useMonth();
   const [searchParams, setSearchParams] = useSearchParams();
 
+  // React Router's setSearchParams(prev => ...) closes over the committed
+  // searchParams from that render and applies updates inside a transition.
+  // Track the latest written params in a ref so rapid or debounced updates
+  // (e.g. search debounce firing right after tapping a row to set ?id=)
+  // compose instead of wiping each other out.
+  const latestSearchParamsRef = useRef(searchParams);
+  const lastCommittedSearchRef = useRef(searchParams.toString());
+  const currentSearch = searchParams.toString();
+  if (currentSearch !== lastCommittedSearchRef.current) {
+    lastCommittedSearchRef.current = currentSearch;
+    latestSearchParamsRef.current = searchParams;
+  }
+
+  const updateSearchParams = useCallback(
+    (
+      updater: (prev: URLSearchParams) => URLSearchParams,
+      options?: { replace?: boolean }
+    ) => {
+      const next = updater(new URLSearchParams(latestSearchParamsRef.current));
+      latestSearchParamsRef.current = next;
+      setSearchParams(next, options);
+    },
+    [setSearchParams]
+  );
+
   // 6-month window ending at the selected month — drives the multi-month
   // scroll. selectedMonth still feeds the filter bar's anchor pill.
   // Amsterdam month boundaries via the canonical helper (not local
@@ -71,7 +96,7 @@ export function Transactions() {
         if (stored) {
           const saved = JSON.parse(stored) as Record<string, string>;
           if (Object.keys(saved).length > 0) {
-            setSearchParams(
+            updateSearchParams(
               (prev) => {
                 const next = new URLSearchParams(prev);
                 for (const [k, v] of Object.entries(saved)) next.set(k, v);
@@ -130,7 +155,7 @@ export function Transactions() {
 
       sessionStorage.setItem(FILTERS_STORAGE_KEY, JSON.stringify(filterParams));
 
-      setSearchParams(
+      updateSearchParams(
         (prev) => {
           const next = new URLSearchParams(prev);
           for (const k of FILTER_KEYS) next.delete(k);
@@ -140,14 +165,14 @@ export function Transactions() {
         { replace: true }
       );
     },
-    [setSearchParams]
+    [updateSearchParams]
   );
 
   // Edit-sheet deep link via ?id=<txn>
   const editId = searchParams.get('id');
   const openEdit = useCallback(
     (id: string) => {
-      setSearchParams(
+      updateSearchParams(
         (prev) => {
           const next = new URLSearchParams(prev);
           next.set('id', id);
@@ -156,10 +181,10 @@ export function Transactions() {
         { replace: false }
       );
     },
-    [setSearchParams]
+    [updateSearchParams]
   );
   const closeEdit = useCallback(() => {
-    setSearchParams(
+    updateSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev);
         next.delete('id');
@@ -167,7 +192,7 @@ export function Transactions() {
       },
       { replace: true }
     );
-  }, [setSearchParams]);
+  }, [updateSearchParams]);
 
   const { data: categories = [] } = useCategories();
   const {
@@ -218,11 +243,25 @@ export function Transactions() {
   // list fetches one page at a time), so when the id isn't in the loaded
   // window, fetch that one document directly. The list copy wins when both
   // exist: it's the fresher, filter-consistent one.
-  const { data: fetchedTransaction } = useTransaction(
+  const { data: fetchedTransaction, isFetched: isFetchedTransaction } = useTransaction(
     editId && !listedTransaction ? editId : null
   );
 
-  const editingTransaction = listedTransaction ?? fetchedTransaction ?? null;
+  // If a filter update excludes the open transaction from the list while the
+  // direct lookup is still in flight, keep the last copy for the same editId
+  // so the edit sheet does not unmount and detach mid-interaction.
+  const lastEditingRef = useRef<Transaction | null>(null);
+  const resolvedTransaction = listedTransaction ?? fetchedTransaction ?? null;
+  if (!editId) {
+    lastEditingRef.current = null;
+  } else if (resolvedTransaction) {
+    lastEditingRef.current = resolvedTransaction;
+  }
+  const editingTransaction =
+    resolvedTransaction ??
+    (editId && !isFetchedTransaction && lastEditingRef.current?.id === editId
+      ? lastEditingRef.current
+      : null);
 
   const months = useMemo(() => groupByMonthThenDay(transactions), [transactions]);
 
