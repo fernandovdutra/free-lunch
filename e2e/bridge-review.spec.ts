@@ -221,11 +221,11 @@ test('bridge review card: approve, undo, reject, stale dismiss, and failed histo
 
   // All three pending items are listed; stale and failed sections start collapsed.
   await expect(page.getByText('BRIDGE REVIEW · 3')).toBeVisible({ timeout: 20_000 });
-  const catItem = page.locator('div.border-t', { hasText: CAT_MERCHANT });
-  const reimbItem = page.locator('div.border-t', { hasText: REIMB_MERCHANT });
-  const rejectItem = page.locator('div.border-t', { hasText: REJECT_MERCHANT });
-  const staleItem = page.locator('div.border-t', { hasText: STALE_MERCHANT });
-  const failedItem = page.locator('div.border-t', { hasText: FAILED_MERCHANT });
+  const catItem = page.locator('div.border-t.py-3', { hasText: CAT_MERCHANT });
+  const reimbItem = page.locator('div.border-t.py-3', { hasText: REIMB_MERCHANT });
+  const rejectItem = page.locator('div.border-t.py-3', { hasText: REJECT_MERCHANT });
+  const staleItem = page.locator('div.border-t.py-3', { hasText: STALE_MERCHANT });
+  const failedItem = page.locator('div.border-t.py-3', { hasText: FAILED_MERCHANT });
   await expect(catItem.getByText('Category: Uncategorized → Groceries')).toBeVisible();
   await expect(reimbItem.getByText(/Reimbursement: mark as work, pending/)).toBeVisible();
 
@@ -269,7 +269,7 @@ test('bridge review card: approve, undo, reject, stale dismiss, and failed histo
   const appliedToggle = page.getByRole('button', { name: /APPLIED · 1/ });
   await expect(appliedToggle).toBeVisible({ timeout: 20_000 });
   await appliedToggle.click();
-  const appliedCatItem = page.locator('div.border-t', { hasText: CAT_MERCHANT });
+  const appliedCatItem = page.locator('div.border-t.py-3', { hasText: CAT_MERCHANT });
   await appliedCatItem.getByRole('button', { name: 'Undo' }).click();
   await expect
     .poll(async () => (await getDoc(`${QUEUE}/${CAT_ID}`))?.fields.status?.stringValue, {
