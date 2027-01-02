@@ -142,6 +142,11 @@ function dayOfThisMonth(day: number): Date {
   return new Date(now.getFullYear(), now.getMonth(), day, 12, 0, 0);
 }
 
+function dayOfMonthsAgo(monthsAgo: number, day: number): Date {
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth() - monthsAgo, day, 12, 0, 0);
+}
+
 export function txnFields(overrides: {
   date: Date;
   description: string;
@@ -318,4 +323,38 @@ export async function stageExpiredBankConnection(): Promise<void> {
 
 export async function removeStagedBankConnection(): Promise<void> {
   await deleteDoc(`users/${TEST_UID}/bankConnections/${STAGED_BANK_CONNECTION.id}`);
+}
+
+// ---------------------------------------------------------------------------
+// Transactions list
+// ---------------------------------------------------------------------------
+
+export const STAGED_TRANSACTION = {
+  id: 'e2e-txn-groceries',
+  merchant: 'E2E Groceries Market',
+  amount: 23.45,
+};
+
+/**
+ * Stages a deterministic groceries transaction inside the Transactions page's
+ * 6-month window, dated two months back so it sits outside the initial
+ * virtualized viewport on a seeded emulator. Keeps tests independent of
+ * random seed ordering and never perturbs current-month budget totals.
+ */
+export async function stageTransactionsData(): Promise<void> {
+  await setDoc(
+    `users/${TEST_UID}/transactions/${STAGED_TRANSACTION.id}`,
+    txnFields({
+      date: dayOfMonthsAgo(2, 15),
+      description: STAGED_TRANSACTION.merchant,
+      counterparty: STAGED_TRANSACTION.merchant,
+      amount: -STAGED_TRANSACTION.amount,
+      categoryId: 'food-groceries',
+      reimbursement: null,
+    })
+  );
+}
+
+export async function removeTransactionsData(): Promise<void> {
+  await deleteDoc(`users/${TEST_UID}/transactions/${STAGED_TRANSACTION.id}`);
 }
